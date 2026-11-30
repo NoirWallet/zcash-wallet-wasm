@@ -1,0 +1,8 @@
+# This crate targets Apple platforms (static library -> xcframework), while the repository root's
+# `.cargo/config.toml` defaults to wasm32 and carries wasm-only rustflags. The nearest configuration file wins,
+# so only `build.target` is overridden here: a bare `cargo build` / `cargo test` in this directory builds for an
+# Apple target, and an explicit `--target` still takes precedence.
+#
+# On Linux CI, name the target: `cargo test --target x86_64-unknown-linux-gnu`.
+[build]
+target = "aarch64-apple-darwin"

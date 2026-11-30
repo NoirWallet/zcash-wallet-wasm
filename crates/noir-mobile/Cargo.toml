@@ -1,0 +1,62 @@
+[package]
+name = "noir-core"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+crate-type = ["lib", "staticlib"]
+
+[dependencies]
+rand_core = { version = "0.6", features = ["getrandom"] }
+uniffi = "0.29"
+thiserror = "2"
+orchard = { version = "0.16", default-features = false }
+zcash_address = { version = "0.14.0", default-features = false }
+zcash_protocol = { version = "0.11", default-features = false }
+pczt = { version = "0.10", default-features = false, features = ["orchard", "sapling", "transparent", "signer"] }
+zeroize = "1"
+snow = { version = "0.9", default-features = false, features = ["default-resolver"] }
+argon2 = { version = "0.5", default-features = false, features = ["alloc"] }
+chacha20poly1305 = { version = "0.10", default-features = false, features = ["alloc"] }
+# Kept in step with the contract-side crates in this repository. Both ends of a cross-device ceremony must be
+# pinned to the same commit, otherwise DKG round 2 fails with "unsupported DKG broadcast format".
+frost-vault-core = { path = "../frost-vault-core" }
+pczt-signer-core = { path = "../pczt-signer-core" }
+vault-keyset = { path = "../vault-keyset" }
+ur = "0.4"
+# Parses UR fragments only to learn which originals each one carries, for restore progress; version matched to `ur`.
+minicbor = "0.19"
+# Only to name FROST's SigningShare / VerifyingShare types; version kept in step with frost-vault-core.
+reddsa = { version = "0.5.2", features = ["frost"] }
+
+[features]
+# Only for generating bindings; never part of the shipped library.
+bindgen = ["uniffi/cli"]
+
+[[bin]]
+name = "uniffi-bindgen"
+path = "uniffi-bindgen.rs"
+required-features = ["bindgen"]
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = true
+
+[dev-dependencies]
+zcash_primitives = { version = "0.31", default-features = false, features = ["std"] }
+vault-fixtures = { path = "../vault-fixtures" }
+rand = { version = "0.10", features = ["sys_rng"] }
+pczt = { version = "0.10", default-features = false, features = ["std", "orchard", "signer", "io-finalizer", "zcp-builder"] }
+
+[patch.crates-io]
+pczt = { path = "../../librustzcash/pczt" }
+zcash_protocol = { path = "../../librustzcash/components/zcash_protocol" }
+zcash_transparent = { path = "../../librustzcash/zcash_transparent" }
+zcash_primitives = { path = "../../librustzcash/zcash_primitives" }
+zcash_keys = { path = "../../librustzcash/zcash_keys" }
+
+# Baseline: this crate ships together with `crates/{frost-vault-core,pczt-signer-core,vault-keyset,vault-fixtures}`
+# and with the `librustzcash` checkout the `[patch.crates-io]` section points at. It is built on its own rather
+# than as part of the root package, so changing any of those crates means regenerating `Cargo.lock` here.

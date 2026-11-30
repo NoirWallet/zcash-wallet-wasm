@@ -1,0 +1,13 @@
+{
+  "name": "noir-interop",
+  "private": true,
+  "type": "module",
+  "description": "Interop tests between iOS (noir-core) and the browser extension; development only",
+  "dependencies": {
+    "@ngraveio/bc-ur": "1.1.13",
+    "buffer": "6.0.3"
+  },
+  "devDependencies": {
+    "esbuild": "^0.25.0"
+  }
+}
