@@ -1,11 +1,5 @@
-# The repository's root .cargo/config.toml defaults to wasm32 and carries wasm-only rustflags plus
-# `[unstable] build-std = ["panic_abort", "std"]`. The nearest configuration file wins:
-#
-# - `build.target` is overridden to an Apple target, so a bare command here does not build for wasm32;
-# - `build-std` is emptied. The root enables it for WASM only, with `panic_abort` and no unwind; leaving it on
-#   for this crate would strip the unwinding UniFFI depends on.
+# The repository's root .cargo/config.toml defaults to wasm32 and carries wasm-only rustflags. The nearest
+# configuration file wins for `build.target`, so this directory builds for the macOS host instead: the build
+# script passes `--target aarch64-apple-ios` for the library, and the binding generator has to run on the host.
 [build]
-target = "aarch64-apple-ios"
-
-[unstable]
-build-std = []
+target = "aarch64-apple-darwin"

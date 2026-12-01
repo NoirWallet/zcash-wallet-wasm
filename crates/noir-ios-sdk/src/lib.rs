@@ -41,12 +41,24 @@ mod tests {
         fn zcash_wallet_abi_version() -> u32;
     }
 
-    /// Under `panic = "abort"` this test kills the process instead of reaching the assertion; the merged
-    /// library has to keep unwinding so UniFFI can report the failure to Swift.
+    /// The manifest has to keep unwinding, because UniFFI turns panics into Swift errors by unwinding.
+    ///
+    /// This checks the *configuration*, not the behaviour: `cargo test` builds test targets with unwinding
+    /// regardless of the profile, so a `catch_unwind` test would pass even under `panic = "abort"`. The
+    /// behavioural check has to run against the release static library on macOS — call into UniFFI and the
+    /// wallet C ABI and confirm a panic comes back as an error instead of exiting. That step is in the
+    /// handoff, not here.
     #[test]
-    fn panics_unwind_so_uniffi_can_turn_them_into_errors() {
-        let caught = std::panic::catch_unwind(|| panic!("deliberate"));
-        assert!(caught.is_err(), "a panic must be catchable, so the profile has to use unwind");
+    fn the_release_profile_wants_unwinding() {
+        let manifest = include_str!("../Cargo.toml");
+        let profile = manifest
+            .split("[profile.release]")
+            .nth(1)
+            .expect("the release profile must be spelled out, not inherited");
+        assert!(
+            profile.lines().any(|line| line.trim() == "panic = \"unwind\""),
+            "the release profile must say panic = \"unwind\"; it is required by UniFFI and by the wallet's C ABI"
+        );
     }
 
     #[test]

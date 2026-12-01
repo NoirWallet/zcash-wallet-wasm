@@ -27,9 +27,12 @@ for target in "$DEVICE" "$SIM"; do
   cargo build --release --lib --locked --target "$target"
 done
 
-# The Swift bindings must come from the same compile as the library, so extract them from the device slice.
-cargo run --release --locked --features bindgen --bin uniffi-bindgen -- generate \
-  --library "target/$DEVICE/release/$LIB" \
+# The Swift bindings must come from the same compile as the library, so they are extracted from the device slice.
+# The generator lives in the signer's crate: adding one here would make this package depend on `uniffi`
+# directly, and building it also builds the wallet crate's `cdylib` for the host, which is not what an iOS
+# build should do. Extracting from the merged library picks up the same component either way.
+cargo run --release --locked --manifest-path ../noir-mobile/Cargo.toml --features bindgen --bin uniffi-bindgen -- generate \
+  --library "$PWD/target/$DEVICE/release/$LIB" \
   --language swift --out-dir "$STAGE/generated"
 
 # Two modules, one headers directory. uniffi emits a modulemap for its own module; the wallet's C ABI is

@@ -16,3 +16,4 @@ CLAUDE.md
 # The migrated mobile crate builds its own artifacts here.
 /crates/noir-mobile/target
 /crates/noir-ios-sdk/target
+/crates/noir-ios-sdk/dist

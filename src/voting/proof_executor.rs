@@ -14,14 +14,22 @@ impl ProofExecutor for RayonProofExecutor {
         #[cfg(not(target_arch = "wasm32"))]
         let (sender, receiver) = tokio::sync::oneshot::channel();
         rayon::spawn(move || {
-            let _ = sender.send(prove(input));
+            // A panic on a worker thread goes to rayon's handler for that thread, which aborts the process by
+            // default — the caller's `catch_unwind` never sees it. Containing it here lets the outcome travel
+            // back, and the caller re-raises it so one place decides what a panic means.
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| prove(input)));
+            let _ = sender.send(outcome);
         });
         Box::pin(async move {
-            receiver.await.unwrap_or_else(|_| {
-                Err(VotingError::ProofFailed {
+            match receiver.await {
+                Ok(Ok(result)) => result,
+                // Re-raised on the caller's thread; do not be tempted to turn this into `ProofFailed`, which
+                // would let a session that panicked midway continue as if nothing happened.
+                Ok(Err(panic)) => std::panic::resume_unwind(panic),
+                Err(_) => Err(VotingError::ProofFailed {
                     message: "proof execution interrupted".into(),
-                })
-            })
+                }),
+            }
         })
     }
 }
@@ -52,5 +60,19 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    #[test]
+    fn a_panicking_proof_reaches_the_caller() {
+        // The caller is what turns this into `SESSION_POISONED`; the executor only has to make sure the panic
+        // crosses the thread boundary instead of aborting the process inside rayon.
+        let caught = std::panic::catch_unwind(|| {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("a current-thread runtime");
+            runtime.block_on(RayonProofExecutor.prove((), |_| -> Result<(), VotingError> { panic!("deliberate") }))
+        });
+        assert!(caught.is_err(), "a panic inside the prove closure must surface to the caller");
     }
 }

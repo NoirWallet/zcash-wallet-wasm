@@ -22,5 +22,7 @@ target = "wasm32-unknown-unknown"
 # single-threaded and owned by the JS-thread session.
 CFLAGS_wasm32_unknown_unknown = "-matomics -mbulk-memory"
 
-[unstable]
-build-std = ["panic_abort", "std"]
+# `build-std` used to live here. Cargo merges `[unstable]` arrays across config files instead of overriding
+# them, so a subdirectory could not turn it off for a non-wasm target, and a std built with `panic_abort`
+# breaks the unwinding the iOS library needs. Every wasm build command therefore passes
+# `-Z build-std=panic_abort,std` itself (see the Makefile); do not put it back here.
