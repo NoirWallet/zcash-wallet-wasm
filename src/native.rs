@@ -232,6 +232,36 @@ impl From<Error> for Failure {
     }
 }
 
+/// Run one call with panics contained, discarding the session if one happens.
+///
+/// This library is built with `panic = "unwind"` because UniFFI needs unwinding to turn Rust panics into Swift
+/// errors. The wallet's own entry point is `extern "C"`, where a panic escaping the boundary aborts the process;
+/// containing it here turns that into an ordinary error, and gives the caller a stable code to branch on.
+///
+/// A panic can leave the session's Rust-side state half-updated (locks, partial writes, a queue mid-update), so the
+/// session is removed rather than reused. Reopening the wallet is the only safe continuation. The error carries a
+/// fixed message: nothing about the request, the keys or the wallet is copied into it.
+fn guarded_run<V, T>(sessions: &mut BTreeMap<u64, V>, handle: u64, call: impl FnOnce(&mut BTreeMap<u64, V>) -> Result<T, Failure>) -> Result<T, Failure> {
+    // The closure needs `&mut`, and the map is still needed afterwards to drop the session, so it is moved out
+    // and put back on both paths.
+    let mut map = std::mem::take(sessions);
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| call(&mut map)));
+    match outcome {
+        Ok(result) => {
+            *sessions = map;
+            result
+        }
+        Err(_) => {
+            map.remove(&handle);
+            *sessions = map;
+            Err(Failure::new(
+                "SESSION_POISONED",
+                "The wallet session was discarded after an internal error; reopen the wallet",
+            ))
+        }
+    }
+}
+
 fn encode(value: impl Serialize) -> Result<Value, Failure> {
     serde_json::to_value(value).map_err(|_| Failure::new("INTERNAL_ERROR", "Could not encode the response"))
 }
@@ -435,7 +465,7 @@ pub unsafe extern "C" fn zcash_wallet_call(handle: u64, json: *const u8, len: us
                 }
             }
             let _guard = ClearCheckpoint(current);
-            runtime.block_on(dispatch(&mut sessions, handle, call))
+            guarded_run(&mut sessions, handle, |sessions| runtime.block_on(dispatch(sessions, handle, call)))
         })
     });
     NativeBuffer::response(outcome)
@@ -447,5 +477,43 @@ pub unsafe extern "C" fn zcash_wallet_buffer_free(buffer: NativeBuffer) {
         // The pointer and length come from NativeBuffer::response and are returned exactly once.
         let mut bytes = unsafe { Box::from_raw(std::ptr::slice_from_raw_parts_mut(buffer.ptr, buffer.len)) };
         bytes.zeroize();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_panicking_call_discards_the_session() {
+        let mut sessions: BTreeMap<u64, u8> = BTreeMap::from([(7, 1)]);
+        let failure = guarded_run(&mut sessions, 7, |_| -> Result<(), Failure> { panic!("deliberate") })
+            .expect_err("a panic must come back as an error, not as a process exit");
+        assert_eq!(failure.0["code"], "SESSION_POISONED");
+        assert_eq!(
+            failure.0["message"], "The wallet session was discarded after an internal error; reopen the wallet",
+            "the message must be fixed text, so nothing from the request or the wallet can leak through it"
+        );
+        assert!(!sessions.contains_key(&7), "a panicked session must not be reusable");
+    }
+
+    #[test]
+    fn a_successful_call_keeps_the_session_and_its_state() {
+        let mut sessions: BTreeMap<u64, u8> = BTreeMap::from([(7, 1)]);
+        let result = guarded_run(&mut sessions, 7, |map| -> Result<(), Failure> {
+            *map.get_mut(&7).expect("the session is present") = 2;
+            Ok(())
+        });
+        assert!(result.is_ok(), "no panic means no error");
+        assert_eq!(sessions.get(&7), Some(&2), "the map is put back unchanged, changes included");
+    }
+
+    #[test]
+    fn a_failed_call_keeps_the_session() {
+        let mut sessions: BTreeMap<u64, u8> = BTreeMap::from([(7, 1)]);
+        let failure = guarded_run(&mut sessions, 7, |_| -> Result<(), Failure> { Err(Failure::new("INVALID_REQUEST", "nope")) })
+            .expect_err("a plain error is passed through");
+        assert_eq!(failure.0["code"], "INVALID_REQUEST");
+        assert!(sessions.contains_key(&7), "an ordinary error is not a reason to discard the session");
     }
 }
