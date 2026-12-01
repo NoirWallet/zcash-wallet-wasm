@@ -1,0 +1,49 @@
+[package]
+name = "noir-ios-sdk"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+publish = false
+description = "One iOS static library carrying both the FROST signer (UniFFI) and the wallet (C ABI)"
+
+[lib]
+# Artifact name: libnoir_wallet_core.a -> NoirWalletCore.xcframework
+name = "noir_wallet_core"
+crate-type = ["staticlib", "rlib"]
+
+[dependencies]
+# Signer: UniFFI exports (noir_core.swift + module noir_coreFFI).
+noir-core = { path = "../noir-mobile" }
+# Wallet: versioned C ABI (zcash_wallet_abi_version / zcash_wallet_call / zcash_wallet_buffer_free).
+# Its default feature is wasm-parallel, which native builds cannot use.
+zcash-wallet-wasm = { path = "../..", default-features = false, features = ["native-sdk"] }
+
+[features]
+# Only for generating the Swift bindings; never part of the shipped library.
+bindgen = ["noir-core/bindgen"]
+
+# UniFFI needs unwinding: `panic = "abort"` exits the process instead of surfacing a Swift error. This is the
+# one hard conflict with the wallet library's previous profile, and the merged library takes unwind.
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+strip = true
+panic = "unwind"
+
+[[bin]]
+name = "uniffi-bindgen"
+path = "uniffi-bindgen.rs"
+required-features = ["bindgen"]
+
+# Both dependency crates carry their own `[patch.crates-io]`, and neither applies here: only the patches of
+# the package being built take effect. This is the union of the two, kept identical to the root package's.
+[patch.crates-io]
+voting-crypto-deps = { path = "../../zcash_voting/browser-deps/voting-crypto-deps" }
+pczt = { path = "../../librustzcash/pczt" }
+zcash_client_backend = { path = "../../librustzcash/zcash_client_backend" }
+zcash_client_sqlite = { path = "../../librustzcash/zcash_client_sqlite" }
+zcash_keys = { path = "../../librustzcash/zcash_keys" }
+zcash_primitives = { path = "../../librustzcash/zcash_primitives" }
+zcash_protocol = { path = "../../librustzcash/components/zcash_protocol" }
+zcash_transparent = { path = "../../librustzcash/zcash_transparent" }

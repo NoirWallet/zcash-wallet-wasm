@@ -1,0 +1,7 @@
+[toolchain]
+# 1.90.0 cannot build this crate: the wallet's voting dependencies require rustc 1.97, and the wasm build in this
+# repository needs nightly for `-Z build-std`. Both halves therefore use the repository's nightly.
+# Keep this in step with the root `rust-toolchain.toml` (if the repository has one) or with CI.
+channel = "nightly-2026-10-20"
+targets = ["aarch64-apple-ios", "aarch64-apple-ios-sim"]
+profile = "minimal"

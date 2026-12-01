@@ -1,0 +1,69 @@
+#!/usr/bin/env bash
+# Build NoirWalletCore.xcframework plus the Swift bindings it belongs with.
+#
+# One static library carries both ABIs: the UniFFI signer (`noir_coreFFI`) and the wallet (`ZcashWallet`).
+# Everything is built into a temporary directory first; `dist/` is only replaced once every step succeeded, so a
+# failed build cannot leave an empty or half-written deliverable behind.
+set -euo pipefail
+cd "$(dirname "$0")"
+
+# Keep this in step with the app's deployment target: Rust and the C code it links compile against it too.
+export IPHONEOS_DEPLOYMENT_TARGET="${IPHONEOS_DEPLOYMENT_TARGET:-17.6}"
+
+LIB=libnoir_wallet_core.a
+DEVICE=aarch64-apple-ios
+# Only arm64 for the simulator, matching what the app ships.
+SIM=aarch64-apple-ios-sim
+STAGE=$(mktemp -d "${TMPDIR:-/tmp}/noir-wallet-core.XXXXXX")
+trap 'rm -rf "$STAGE"' EXIT
+
+source_revision=$(git rev-parse --short HEAD)
+if [ -n "$(git status --porcelain)" ]; then
+  echo "warning: working tree is dirty; the artifacts will not match commit $source_revision exactly" >&2
+fi
+echo "building from $source_revision"
+
+for target in "$DEVICE" "$SIM"; do
+  cargo build --release --lib --locked --target "$target"
+done
+
+# The Swift bindings must come from the same compile as the library, so extract them from the device slice.
+cargo run --release --locked --features bindgen --bin uniffi-bindgen -- generate \
+  --library "target/$DEVICE/release/$LIB" \
+  --language swift --out-dir "$STAGE/generated"
+
+# Two modules, one headers directory. uniffi emits a modulemap for its own module; the wallet's C ABI is
+# declared alongside it.
+HDR=$STAGE/headers
+mkdir -p "$HDR"
+cp "$STAGE/generated"/*.h "$HDR"/
+cp ../native/include/zcash_wallet.h "$HDR"/
+{
+  echo "module noir_coreFFI {"
+  echo '    header "noir_coreFFI.h"'
+  echo "    export *"
+  echo '    use "Darwin"'
+  echo '    use "_Builtin_stdbool"'
+  echo '    use "_Builtin_stdint"'
+  echo "}"
+  echo
+  echo "module ZcashWallet {"
+  echo '    header "zcash_wallet.h"'
+  echo "    export *"
+  echo "}"
+} > "$HDR/module.modulemap"
+
+xcodebuild -create-xcframework \
+  -library "target/$DEVICE/release/$LIB" -headers "$HDR" \
+  -library "target/$SIM/release/$LIB" -headers "$HDR" \
+  -output "$STAGE/NoirWalletCore.xcframework"
+
+mkdir -p "$STAGE/Swift"
+cp "$STAGE/generated"/*.swift "$STAGE/Swift/"
+
+# Everything exists: swap it into place.
+rm -rf dist
+mkdir -p dist
+cp -R "$STAGE/NoirWalletCore.xcframework" dist/
+cp -R "$STAGE/Swift" dist/
+echo "built dist/NoirWalletCore.xcframework and dist/Swift/ from $source_revision"
