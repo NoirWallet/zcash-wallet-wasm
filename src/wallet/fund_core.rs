@@ -163,7 +163,8 @@ where
     W: WalletRead<AccountId = AccountId>
         + WalletWrite
         + InputSource<AccountId = <W as WalletRead>::AccountId, Error = <W as WalletRead>::Error, NoteRef = NoteRef>
-        + WalletCommitmentTrees,
+        + WalletCommitmentTrees
+        + super::Snapshot,
     AccountId: Copy + Debug + Eq + Hash + Default + Send + Sync + ConditionallySelectable + Serialize + DeserializeOwned + 'static,
     NoteRef: Copy + Eq + Ord + Debug,
     Error: From<<W as WalletRead>::Error>,

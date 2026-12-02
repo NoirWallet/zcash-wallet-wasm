@@ -315,6 +315,7 @@ async fn dispatch(sessions: &mut BTreeMap<u64, Session>, handle: u64, call: Call
                 compact_block_cdn,
                 zero_indexer_options,
             )?;
+            crate::wallet::durability::install(persist_wallet_checkpoint);
             static NEXT_HANDLE: AtomicU64 = AtomicU64::new(1);
             let id = NEXT_HANDLE
                 .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
@@ -421,6 +422,13 @@ type Checkpoint = unsafe extern "C" fn(*const u8, usize, u64, *mut c_void) -> i3
 thread_local! {
     static SESSIONS: RefCell<BTreeMap<u64, Session>> = const { RefCell::new(BTreeMap::new()) };
     static CHECKPOINT: Cell<Option<(Checkpoint, *mut c_void)>> = const { Cell::new(None) };
+}
+
+/// The wallet's durability hook. Before a transaction is submitted the wallet asks for a snapshot to
+/// be saved; `revision = 0` marks the wallet database, which is what the host stores as its last
+/// known state. No registered host callback means there is nothing to save.
+fn persist_wallet_checkpoint(bytes: &[u8]) -> bool {
+    CHECKPOINT.with(|current| current.get().is_none() || persist_checkpoint(bytes, 0))
 }
 
 fn persist_checkpoint(bytes: &[u8], revision: u64) -> bool {

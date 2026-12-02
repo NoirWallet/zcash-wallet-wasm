@@ -475,6 +475,74 @@ pub trait WalletChainRevision {
     fn chain_state_revision(&self) -> Self::Revision;
 }
 
+/// Where the native entry point hangs the "save the wallet now" callback. The wallet does not own
+/// persistence: the host does, and a save has to start from the wallet side at exactly one point —
+/// right before transactions are submitted, once they are already recorded locally.
+#[cfg(all(feature = "native-sdk", not(target_arch = "wasm32")))]
+pub(crate) mod durability {
+    use std::cell::Cell;
+
+    thread_local! {
+        // A plain function pointer: it reads the per-call host context at call time, so no closure
+        // has to be kept alive across calls or copied when the wallet is cloned.
+        static HOOK: Cell<Option<fn(&[u8]) -> bool>> = const { Cell::new(None) };
+    }
+
+    pub(crate) fn install(hook: fn(&[u8]) -> bool) {
+        HOOK.with(|slot| slot.set(Some(hook)));
+    }
+
+    /// True when there is nothing to save or the host accepted the snapshot.
+    pub(crate) fn checkpoint(bytes: &[u8]) -> bool {
+        HOOK.with(|slot| slot.get()).is_none_or(|hook| hook(bytes))
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn no_hook_accepts_the_snapshot() {
+            HOOK.with(|slot| slot.set(None));
+            assert!(checkpoint(b"bytes"));
+        }
+
+        #[test]
+        fn a_refusing_hook_blocks_the_snapshot() {
+            fn refuse(_: &[u8]) -> bool {
+                false
+            }
+            install(refuse);
+            assert!(!checkpoint(b"bytes"));
+            HOOK.with(|slot| slot.set(None));
+        }
+    }
+}
+
+/// One database can hand the host a snapshot of itself. Only the in-memory wallet needs this; it is
+/// the saving half of the durability hook above.
+pub(crate) trait Snapshot {
+    fn save(&self) -> Result<(), Error>;
+}
+
+impl<P: Parameters> Snapshot for MemoryWalletDb<P> {
+    fn save(&self) -> Result<(), Error> {
+        #[cfg(all(feature = "native-sdk", not(target_arch = "wasm32")))]
+        {
+            let mut bytes = Vec::new();
+            let encoded_len = self.encoded_len()?;
+            bytes
+                .try_reserve_exact(encoded_len)
+                .map_err(|e| Error::Generic(format!("Failed to allocate {encoded_len} bytes for wallet database serialization: {e}")))?;
+            self.encode(&mut bytes)?;
+            if !durability::checkpoint(&bytes) {
+                return Err(Error::Generic("could not save the wallet before submitting the transaction".into()));
+            }
+        }
+        Ok(())
+    }
+}
+
 impl<P: Parameters> WalletChainRevision for MemoryWalletDb<P> {
     type Revision = zcash_client_memory::ChainStateRevision;
 
@@ -576,7 +644,8 @@ where
     W: WalletRead<AccountId = AccountId>
         + WalletWrite
         + InputSource<AccountId = <W as WalletRead>::AccountId, Error = <W as WalletRead>::Error, NoteRef = NoteRef>
-        + WalletCommitmentTrees,
+        + WalletCommitmentTrees
+        + Snapshot,
     AccountId: Copy + Debug + Eq + Hash + Default + Send + Sync + ConditionallySelectable + Serialize + DeserializeOwned + 'static,
     NoteRef: Copy + Eq + Ord + Debug,
     Error: From<<W as WalletRead>::Error>,
@@ -1654,6 +1723,11 @@ where
     }
 
     async fn submit_stored_transfer_transactions(&self, txids: &NonEmpty<TxId>) -> Result<TransferResult, Error> {
+        // These transactions are already in the database; hand the host a snapshot that contains them
+        // before any of them can reach the network. A panic or a crash after this point then leaves a
+        // reopenable state that knows about the transaction instead of one that could send it twice.
+        #[cfg(all(feature = "native-sdk", not(target_arch = "wasm32")))]
+        self.db.read().await.save()?;
         let transactions = self.load_stored_transfer_transactions(txids).await?;
         Ok(submit_transfer_transactions_with(transactions, |raw, requires_zero_indexer| {
             self.submit_raw_transaction(raw, requires_zero_indexer)
