@@ -75,12 +75,11 @@ function check(name, actual, expected) {
 // glue that `getrandom`'s `js` feature drags in would be a deployment surprise, so list them rather
 // than ignore them.
 const declared = WebAssembly.Module.imports(new WebAssembly.Module(bytes));
+const memoryImports = declared.filter((i) => i.module === "env" && i.name === "memory" && i.kind === "memory");
+const otherImports = declared.filter((i) => !i.module.startsWith("__wbindgen") && !memoryImports.includes(i));
 check(
   "imports are the shared memory plus wasm-bindgen glue",
-  declared.filter((i) => !i.module.startsWith("__wbindgen")).length === 1 &&
-    declared[0].module === "env" &&
-    declared[0].name === "memory" &&
-    declared[0].kind === "memory",
+  memoryImports.length === 1 && otherImports.length === 0,
   true,
 );
 
