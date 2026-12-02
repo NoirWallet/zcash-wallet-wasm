@@ -611,6 +611,42 @@ mod tests {
         assert!(!other.may_submit_transaction());
     }
 
+    /// A send-class call must be refused before any work happens, and the orchard migration is one of
+    /// them. The handle is deliberately unknown: the refusal has to come before the session lookup, so
+    /// a method that is classified as read-only fails here instead of proving for seconds and only then
+    /// being stopped. Addresses and keys are not validated before this point.
+    #[test]
+    #[cfg(all(feature = "native-sdk", not(target_arch = "wasm32")))]
+    fn send_class_calls_need_a_checkpoint_before_anything_else() {
+        let key = r#"{"network":"test","phrase":"abandon","account_index":0}"#;
+        let requests = [
+            format!(
+                r#"{{"method":"wallet","call":{{"method":"oneclick_pczt_orchard_migration","account_id":0,"to_address":"utest1x","usk":{key},"seed_fp":[],"sapling_proof_gen_key":null,"memo":null,"marginal_fee_zats":0,"expiry_delta_blocks":null}}}}"#
+            ),
+            format!(
+                r#"{{"method":"wallet","call":{{"method":"oneclick_transfer","account_id":0,"to_address":"utest1x","value":0,"usk":{key},"funding_source":"shielded","memo":null,"marginal_fee_zats":null,"expiry_delta_blocks":null}}}}"#
+            ),
+            r#"{"method":"wallet","call":{"method":"pczt_prove_and_send","pczt":[]}}"#.to_string(),
+        ];
+        for request in requests {
+            let buffer = unsafe { zcash_wallet_call(1, request.as_ptr(), request.len(), None, std::ptr::null_mut()) };
+            let response: Value =
+                serde_json::from_slice(unsafe { std::slice::from_raw_parts(buffer.ptr, buffer.len) }).expect("every response is a JSON envelope");
+            let code = &response["error"]["code"];
+            assert_eq!(
+                code, "CHECKPOINT_REQUIRED",
+                "request {request} was not refused as a send-class call: {response}"
+            );
+        }
+
+        // A method that does not submit still reaches the session lookup.
+        let read = r#"{"method":"wallet","call":{"method":"get_wallet_summary"}}"#;
+        let buffer = unsafe { zcash_wallet_call(1, read.as_ptr(), read.len(), None, std::ptr::null_mut()) };
+        let response: Value = serde_json::from_slice(unsafe { std::slice::from_raw_parts(buffer.ptr, buffer.len) }).expect("every response is a JSON envelope");
+        assert_eq!(response["error"]["code"], "INVALID_HANDLE", "read-only methods must not be treated as sends");
+        unsafe { zcash_wallet_buffer_free(buffer) };
+    }
+
     /// The harness is a request variant, not a separate export, so this is what a host sends. Kept out
     /// of every build that does not ask for the feature: an unknown method is an `INVALID_REQUEST`.
     #[test]

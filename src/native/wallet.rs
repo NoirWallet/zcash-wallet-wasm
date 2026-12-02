@@ -259,11 +259,13 @@ impl WalletCall {
     /// stops compiling.
     pub(super) fn may_submit_transaction(&self) -> bool {
         match self {
-            // These store a transaction and then submit it.
+            // These sign, prove, store a transaction and then submit it — including the orchard
+            // migration, which only looks like a PCZT step.
             Self::OneclickPcztTransfer { .. }
             | Self::OneclickTransfer { .. }
             | Self::OneclickPcztTransparentTransfer { .. }
             | Self::OneclickPcztShield { .. }
+            | Self::OneclickPcztOrchardMigration { .. }
             | Self::PcztProveAndSend { .. }
             | Self::OneclickPcztTransferDynamicFee { .. }
             | Self::OneclickPcztTransparentTransferDynamicFee { .. }
@@ -295,7 +297,6 @@ impl WalletCall {
             | Self::PcztCreateTransparent { .. }
             | Self::PcztShieldCreate { .. }
             | Self::PcztOrchardMigrationCreate { .. }
-            | Self::OneclickPcztOrchardMigration { .. }
             | Self::EstimateOrchardMigrationFee { .. }
             | Self::EstimateTransfer { .. }
             | Self::EstimatePcztTransferFee { .. }
