@@ -358,7 +358,18 @@ async fn dispatch(sessions: &mut BTreeMap<u64, Session>, handle: u64, call: Call
             sessions.remove(&handle);
             Ok(Value::Null)
         }
-        Call::Wallet { call } => call.run(&mut session(sessions, handle)?.wallet).await,
+        Call::Wallet { call } => {
+            // Fail before proving: a send-class call that cannot take a snapshot is a wiring error,
+            // and it should surface immediately rather than after seconds of proof generation.
+            #[cfg(all(feature = "native-sdk", not(target_arch = "wasm32")))]
+            if call.may_submit_transaction() && !has_checkpoint() {
+                return Err(Failure::new(
+                    "CHECKPOINT_REQUIRED",
+                    "This method can submit a transaction and needs a checkpoint callback",
+                ));
+            }
+            call.run(&mut session(sessions, handle)?.wallet).await
+        }
         Call::VotingOpen { account_id, db_bytes } => {
             let session = session(sessions, handle)?;
             if session.voting.contains_key(&account_id) {
@@ -452,6 +463,11 @@ thread_local! {
 /// be saved; `revision = 0` marks the wallet database, which is what the host stores as its last
 /// known state. A call without a registered callback refuses: submitting is not allowed when the
 /// caller cannot take the snapshot.
+/// Whether this call was given a checkpoint callback.
+fn has_checkpoint() -> bool {
+    CHECKPOINT.with(|current| current.get().is_some())
+}
+
 fn persist_wallet_checkpoint(bytes: &[u8]) -> Result<(), crate::wallet::durability::CheckpointError> {
     use crate::wallet::durability::CheckpointError;
     CHECKPOINT.with(|current| match current.get() {

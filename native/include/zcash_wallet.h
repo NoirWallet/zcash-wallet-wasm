@@ -28,10 +28,12 @@ uint32_t zcash_wallet_abi_version(void);
  * A checkpoint runs synchronously on that thread and must not reenter the SDK.
  *
  * Methods that can submit a transaction require a checkpoint. Without one they
- * fail with CHECKPOINT_REQUIRED and nothing is sent; if the callback returns
+ * fail with CHECKPOINT_REQUIRED before doing any work and nothing is sent; if the callback returns
  * non-zero the call fails with CHECKPOINT_REJECTED and nothing is sent. A panic
  * after the snapshot is accepted returns SESSION_POISONED with
  * "may_have_broadcast": true, so the caller knows to reconcile before retrying.
+ * The requirement is process-wide: once a wallet has been opened, every later
+ * submission in that process needs a checkpoint callback.
  *
  * Release every response with zcash_wallet_buffer_free.
  */

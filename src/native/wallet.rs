@@ -254,18 +254,65 @@ pub(super) enum WalletCall {
 impl WalletCall {
     /// The calls that can put a transaction on the network. A panic while running one of these leaves
     /// the submission outcome unknown, and the caller has to reconcile before retrying.
+    ///
+    /// Written as an exhaustive match on purpose: a new variant has to be classified here, or this
+    /// stops compiling.
     pub(super) fn may_submit_transaction(&self) -> bool {
-        matches!(
-            self,
+        match self {
+            // These store a transaction and then submit it.
             Self::OneclickPcztTransfer { .. }
-                | Self::OneclickTransfer { .. }
-                | Self::OneclickPcztTransparentTransfer { .. }
-                | Self::OneclickPcztShield { .. }
-                | Self::PcztProveAndSend { .. }
-                | Self::OneclickPcztTransferDynamicFee { .. }
-                | Self::OneclickPcztTransparentTransferDynamicFee { .. }
-                | Self::OneclickPcztShieldDynamicFee { .. }
-        )
+            | Self::OneclickTransfer { .. }
+            | Self::OneclickPcztTransparentTransfer { .. }
+            | Self::OneclickPcztShield { .. }
+            | Self::PcztProveAndSend { .. }
+            | Self::OneclickPcztTransferDynamicFee { .. }
+            | Self::OneclickPcztTransparentTransferDynamicFee { .. }
+            | Self::OneclickPcztShieldDynamicFee { .. } => true,
+            // Everything else only reads, or writes without reaching the network.
+            Self::SetZeroIndexerOptions { .. }
+            | Self::CreateAccount { .. }
+            | Self::Sync
+            | Self::SyncNextBatch { .. }
+            | Self::SyncNextBatchOptimized { .. }
+            | Self::GetWalletSummary
+            | Self::GetAccountBirthday { .. }
+            | Self::GetBlockTime { .. }
+            | Self::GetLatestHeight
+            | Self::GetIronwoodActivationHeight
+            | Self::GetBlockByTime { .. }
+            | Self::GetTransactionHistory { .. }
+            | Self::PrepareSyncBatch { .. }
+            | Self::SyncSessionSetup
+            | Self::PrepareSyncBatchOptimized { .. }
+            | Self::ScanJournalEntry { .. }
+            | Self::ReplayJournalEntries { .. }
+            | Self::DbToBytes
+            | Self::DbToBytesChunked
+            | Self::GetAccountIdByName { .. }
+            | Self::GetAccountHdIndex { .. }
+            | Self::ListShieldedAddresses { .. }
+            | Self::PcztCreate { .. }
+            | Self::PcztCreateTransparent { .. }
+            | Self::PcztShieldCreate { .. }
+            | Self::PcztOrchardMigrationCreate { .. }
+            | Self::OneclickPcztOrchardMigration { .. }
+            | Self::EstimateOrchardMigrationFee { .. }
+            | Self::EstimateTransfer { .. }
+            | Self::EstimatePcztTransferFee { .. }
+            | Self::EstimatePcztTransparentTransferFee { .. }
+            | Self::EstimatePcztMaxTransfer { .. }
+            | Self::EstimatePcztMaxTransparentTransfer { .. }
+            | Self::EstimatePcztShieldFee { .. }
+            | Self::GetLatestBlock
+            | Self::GetUnifiedAddresses { .. }
+            | Self::GetNextShieldedAddress { .. }
+            | Self::CreateAccountUfvk { .. }
+            | Self::CreateAccountUfvkExternal { .. }
+            | Self::PcztProve { .. }
+            | Self::PcztStore { .. }
+            | Self::GetStoredTransactionBytes { .. }
+            | Self::PcztStoreDetailed { .. } => false,
+        }
     }
 
     pub(super) async fn run(self, wallet: &mut WebWallet) -> Result<Value, Failure> {

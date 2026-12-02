@@ -1766,16 +1766,28 @@ where
     }
 
     async fn submit_stored_transfer_transactions(&self, txids: &NonEmpty<TxId>) -> Result<TransferResult, Error> {
-        // These transactions are already in the database; hand the host a snapshot that contains them
-        // before any of them can reach the network. A panic or a crash after this point then leaves a
-        // reopenable state that knows about the transaction instead of one that could send it twice.
+        self.submit_stored_transfer_transactions_with(txids, |raw, requires_zero_indexer| self.submit_raw_transaction(raw, requires_zero_indexer))
+            .await
+    }
+
+    /// Take the snapshot, then load the transactions it covers. These transactions are already in the
+    /// database, and the snapshot has to contain them before any of them can reach the network: a
+    /// panic or a crash after this point then leaves a reopenable state that knows about the
+    /// transaction instead of one that could send it twice. Split out so the order is testable
+    /// without a network.
+    async fn prepare_submission(&self, txids: &NonEmpty<TxId>) -> Result<NonEmpty<TransactionToSubmit>, Error> {
         #[cfg(all(feature = "native-sdk", not(target_arch = "wasm32")))]
         self.db.read().await.save()?;
-        let transactions = self.load_stored_transfer_transactions(txids).await?;
-        Ok(submit_transfer_transactions_with(transactions, |raw, requires_zero_indexer| {
-            self.submit_raw_transaction(raw, requires_zero_indexer)
-        })
-        .await)
+        self.load_stored_transfer_transactions(txids).await
+    }
+
+    async fn submit_stored_transfer_transactions_with<F, Fut>(&self, txids: &NonEmpty<TxId>, submit: F) -> Result<TransferResult, Error>
+    where
+        F: FnMut(service::RawTransaction, bool) -> Fut,
+        Fut: std::future::Future<Output = Result<service::SendResponse, tonic::Status>>,
+    {
+        let transactions = self.prepare_submission(txids).await?;
+        Ok(submit_transfer_transactions_with(transactions, submit).await)
     }
 
     pub async fn send_authorized_transactions(&self, txids: &NonEmpty<TxId>) -> Result<TransferResult, Error> {
@@ -1925,19 +1937,134 @@ mod tests {
         durability::reset_requirement();
     }
 
-    /// `save()` has to run before the transactions are even loaded: loading is cheap, but the ordering
-    /// is the whole point — a submission must never start without an accepted snapshot.
-    #[test]
+    /// A database holding one transaction that is ready to be sent, plus its id.
     #[cfg(all(feature = "native-sdk", not(target_arch = "wasm32")))]
-    fn the_snapshot_is_taken_before_transactions_are_loaded() {
-        let source = include_str!("wallet.rs");
-        let function = source
-            .split("async fn submit_stored_transfer_transactions")
-            .nth(1)
-            .expect("the submit function moved; update this test");
-        let save = function.find("save()?").expect("the submit function must save first");
-        let load = function.find("load_stored_transfer_transactions").expect("it must still load by txid");
-        assert!(save < load, "the snapshot has to be taken before the transactions are loaded");
+    fn db_with_pending_transaction() -> (super::MemoryWalletDb<Network>, super::TxId) {
+        use zcash_client_backend::data_api::{SentTransaction, WalletWrite};
+
+        let network = Network::TestNetwork;
+        let orchard_bytes = hex::decode(include_str!("wallet/zip244_orchard.hex").trim()).unwrap();
+        let vector = super::Transaction::read(orchard_bytes.as_slice(), zcash_protocol::consensus::BranchId::Nu5).unwrap();
+        let tx = zcash_primitives::transaction::TransactionData::from_parts(
+            super::TxVersion::V5,
+            zcash_protocol::consensus::BranchId::Nu5,
+            0,
+            vector.expiry_height(),
+            None,
+            None,
+            None,
+            vector.orchard_bundle().cloned(),
+        )
+        .freeze()
+        .unwrap();
+        let txid = tx.txid();
+        let mut db = super::MemoryWalletDb::new(network, 100);
+        db.store_transactions_to_be_sent(&[SentTransaction::new(
+            &tx,
+            time::OffsetDateTime::now_utc(),
+            TargetHeight::from(BlockHeight::from_u32(2_000_000)),
+            Default::default(),
+            &[],
+            Zatoshis::ZERO,
+            &[],
+        )])
+        .unwrap();
+        (db, txid)
+    }
+
+    #[cfg(all(feature = "native-sdk", not(target_arch = "wasm32")))]
+    fn wallet_with(db: super::MemoryWalletDb<Network>) -> super::Wallet<super::MemoryWalletDb<Network>, tonic_web_wasm_client::Client> {
+        super::Wallet::new(db, tonic_web_wasm_client::Client::new("https://example.invalid".into()), Network::TestNetwork).unwrap()
+    }
+
+    /// A refused snapshot means the submitter is never reached, and the error comes back as such.
+    #[tokio::test]
+    #[cfg(all(feature = "native-sdk", not(target_arch = "wasm32")))]
+    async fn a_refused_snapshot_stops_before_the_submitter() {
+        use super::durability::{self, CheckpointError};
+        use nonempty::NonEmpty;
+
+        fn refuse(_: &[u8]) -> Result<(), CheckpointError> {
+            Err(CheckpointError::Rejected)
+        }
+
+        let (db, txid) = db_with_pending_transaction();
+        let wallet = wallet_with(db);
+        durability::require_snapshot();
+        durability::install(refuse);
+        let mut submits = 0;
+        let result = wallet
+            .submit_stored_transfer_transactions_with(&NonEmpty::new(txid), |_, _| {
+                submits += 1;
+                async { Ok(service::SendResponse::default()) }
+            })
+            .await;
+        durability::reset_requirement();
+        assert!(matches!(result, Err(super::Error::CheckpointRejected)), "a refusal has to surface");
+        assert_eq!(submits, 0, "nothing may be submitted after a refusal");
+    }
+
+    /// No callback at all is the same: an error, and no submission.
+    #[tokio::test]
+    #[cfg(all(feature = "native-sdk", not(target_arch = "wasm32")))]
+    async fn a_missing_snapshot_stops_before_the_submitter() {
+        use super::durability;
+        use nonempty::NonEmpty;
+
+        let (db, txid) = db_with_pending_transaction();
+        let wallet = wallet_with(db);
+        durability::require_snapshot();
+        let mut submits = 0;
+        let result = wallet
+            .submit_stored_transfer_transactions_with(&NonEmpty::new(txid), |_, _| {
+                submits += 1;
+                async { Ok(service::SendResponse::default()) }
+            })
+            .await;
+        durability::reset_requirement();
+        assert!(matches!(result, Err(super::Error::CheckpointRequired)), "a missing callback has to surface");
+        assert_eq!(submits, 0, "nothing may be submitted without a snapshot");
+    }
+
+    /// The snapshot is taken before the transactions are loaded, and the bytes handed over decode to a
+    /// database that knows about the transaction that is about to be submitted.
+    #[tokio::test]
+    #[cfg(all(feature = "native-sdk", not(target_arch = "wasm32")))]
+    async fn the_snapshot_contains_the_transaction_about_to_be_submitted() {
+        use super::durability;
+        use nonempty::NonEmpty;
+        use std::cell::RefCell;
+        use zcash_client_backend::data_api::WalletRead;
+
+        thread_local! {
+            static SNAPSHOT: RefCell<Option<Vec<u8>>> = const { RefCell::new(None) };
+        }
+        fn accept(bytes: &[u8]) -> Result<(), durability::CheckpointError> {
+            SNAPSHOT.with(|slot| *slot.borrow_mut() = Some(bytes.to_vec()));
+            Ok(())
+        }
+
+        let (db, txid) = db_with_pending_transaction();
+        let wallet = wallet_with(db);
+        durability::require_snapshot();
+        durability::install(accept);
+        let mut submits = 0;
+        let result = wallet
+            .submit_stored_transfer_transactions_with(&NonEmpty::new(txid), |_, _| {
+                submits += 1;
+                async { Ok(service::SendResponse::default()) }
+            })
+            .await;
+        durability::reset_requirement();
+        assert!(result.is_ok(), "an accepted snapshot lets the submission run");
+        assert_eq!(submits, 1);
+
+        let bytes = SNAPSHOT.with(|slot| slot.borrow_mut().take()).expect("the snapshot has to have been taken");
+        let restored = super::MemoryWalletDb::decode_new(bytes.as_slice(), Network::TestNetwork, 100).expect("the snapshot decodes");
+        assert!(
+            restored.get_transaction(txid).unwrap().is_some(),
+            "the snapshot has to contain the transaction that is about to be submitted"
+        );
     }
 
     #[test]
