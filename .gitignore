@@ -17,3 +17,5 @@ CLAUDE.md
 /crates/noir-mobile/target
 /crates/noir-ios-sdk/target
 /crates/noir-ios-sdk/dist
+/crates/noir-ios-sdk/dist-harness
+/crates/noir-mobile-merged-test/

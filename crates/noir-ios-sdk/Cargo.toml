@@ -11,6 +11,12 @@ description = "One iOS static library carrying both the FROST signer (UniFFI) an
 name = "noir_wallet_core"
 crate-type = ["staticlib", "rlib"]
 
+[features]
+default = []
+# Test-only entry points that panic on purpose, so a host build can prove that a panic arrives as an
+# error in the merged library too. Never enable it for a release artifact.
+panic-harness = ["noir-core/panic-harness", "zcash-wallet-wasm/panic-harness", "zcash-wallet-wasm/voting"]
+
 [dependencies]
 # Signer: UniFFI exports (noir_core.swift + module noir_coreFFI).
 noir-core = { path = "../noir-mobile" }

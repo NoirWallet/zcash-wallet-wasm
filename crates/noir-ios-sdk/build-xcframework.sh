@@ -10,6 +10,15 @@ cd "$(dirname "$0")"
 # Keep this in step with the app's deployment target: Rust and the C code it links compile against it too.
 export IPHONEOS_DEPLOYMENT_TARGET="${IPHONEOS_DEPLOYMENT_TARGET:-17.6}"
 
+# `PANIC_HARNESS=1` builds the same library with the test-only panic entry points and writes to
+# `dist-harness/` instead of `dist/`, so a harness artifact can never be mistaken for a release one.
+HARNESS=${PANIC_HARNESS:-0}
+OUT=dist
+FEATURES=()
+if [ "$HARNESS" = "1" ]; then
+  OUT=dist-harness
+  FEATURES=(--features panic-harness)
+fi
 LIB=libnoir_wallet_core.a
 DEVICE=aarch64-apple-ios
 # Only arm64 for the simulator, matching what the app ships.
@@ -36,14 +45,18 @@ expect_clean() {
 }
 
 for target in "$DEVICE" "$SIM"; do
-  cargo build --release --lib --locked --target "$target"
+  cargo build --release --lib --locked --target "$target" "${FEATURES[@]+"${FEATURES[@]}"}"
 done
 
 # The Swift bindings must come from the same compile as the library, so they are extracted from the device slice.
 # The generator lives in the signer's crate: adding one here would make this package depend on `uniffi`
 # directly, and building it also builds the wallet crate's `cdylib` for the host, which is not what an iOS
 # build should do. Extracting from the merged library picks up the same component either way.
-cargo run --release --locked --manifest-path ../noir-mobile/Cargo.toml --features bindgen --bin uniffi-bindgen -- generate \
+BINDGEN_FEATURES=(--features bindgen)
+if [ "$HARNESS" = "1" ]; then
+  BINDGEN_FEATURES=(--features bindgen,panic-harness)
+fi
+cargo run --release --locked --manifest-path ../noir-mobile/Cargo.toml "${BINDGEN_FEATURES[@]}" --bin uniffi-bindgen -- generate \
   --library "$PWD/target/$DEVICE/release/$LIB" \
   --language swift --out-dir "$STAGE/generated"
 
@@ -68,10 +81,14 @@ cp ../../native/include/zcash_wallet.h "$HDR"/
   echo "}"
 } > "$HDR/module.modulemap"
 
+NAME=NoirWalletCore
+if [ "$HARNESS" = "1" ]; then
+  NAME=NoirWalletCoreHarness
+fi
 xcodebuild -create-xcframework \
   -library "target/$DEVICE/release/$LIB" -headers "$HDR" \
   -library "target/$SIM/release/$LIB" -headers "$HDR" \
-  -output "$STAGE/NoirWalletCore.xcframework"
+  -output "$STAGE/$NAME.xcframework"
 
 mkdir -p "$STAGE/Swift"
 cp "$STAGE/generated"/*.swift "$STAGE/Swift/"
@@ -79,8 +96,8 @@ cp "$STAGE/generated"/*.swift "$STAGE/Swift/"
 expect_clean
 
 # Everything exists: swap it into place.
-rm -rf dist
-mkdir -p dist
-cp -R "$STAGE/NoirWalletCore.xcframework" dist/
-cp -R "$STAGE/Swift" dist/
-echo "built dist/NoirWalletCore.xcframework and dist/Swift/ from $source_revision"
+rm -rf "$OUT"
+mkdir -p "$OUT"
+cp -R "$STAGE/$NAME.xcframework" "$OUT/"
+cp -R "$STAGE/Swift" "$OUT/"
+echo "built $OUT/$NAME.xcframework and $OUT/Swift/ from $source_revision"

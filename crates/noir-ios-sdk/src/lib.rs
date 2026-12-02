@@ -61,6 +61,19 @@ mod tests {
         );
     }
 
+    /// The harness features exist so a host can prove panic handling on a test build. They must never
+    /// be part of what ships, so the default feature set has to stay empty.
+    #[test]
+    fn the_panic_harness_is_not_part_of_the_default_build() {
+        let manifest = include_str!("../Cargo.toml");
+        let features = manifest.split("[features]").nth(1).expect("the crate must spell out its features");
+        let default = features
+            .lines()
+            .find(|line| line.trim_start().starts_with("default"))
+            .expect("the default feature set must be spelled out");
+        assert_eq!(default.trim(), "default = []", "the harness must not be enabled by default");
+    }
+
     #[test]
     fn both_abis_are_linked_in() {
         noir_core::uniffi_reexport_hack();
