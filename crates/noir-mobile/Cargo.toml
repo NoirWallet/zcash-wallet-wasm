@@ -32,6 +32,9 @@ reddsa = { version = "0.5.2", features = ["frost"] }
 [features]
 # Only for generating bindings; never part of the shipped library.
 bindgen = ["uniffi/cli"]
+# Test-only entry point that panics on purpose, so a host can prove that a panic arrives as an
+# error instead of killing the process. Never enable it in a shipped build.
+panic-harness = []
 
 [[bin]]
 name = "uniffi-bindgen"

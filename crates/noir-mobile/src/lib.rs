@@ -52,6 +52,14 @@ pub fn core_version() -> String {
     env!("CARGO_PKG_VERSION").to_string()
 }
 
+/// Panics on purpose. Compiled only with the `panic-harness` feature, which is never part of a
+/// shipped build; the host links a build with that feature and expects a Swift error, not an exit.
+#[cfg(feature = "panic-harness")]
+#[uniffi::export]
+pub fn panic_harness() {
+    panic!("panic harness: requested by the host");
+}
+
 /// Bytes addressed by participant slot: DKG broadcasts, round-2 packages, static keys.
 #[derive(uniffi::Record, Clone)]
 pub struct SlotBytes {

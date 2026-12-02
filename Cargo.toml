@@ -17,6 +17,9 @@ wasm-parallel = ["wasm-bindgen-rayon", "multicore"]
 voting = ["dep:zcash_voting", "dep:futures-channel", "dep:web-sys", "dep:base64", "dep:rand_core"]
 native-sdk = ["voting", "multicore", "tokio/rt-multi-thread", "tonic/channel", "tonic/tls-webpki-roots", "tonic/tls-ring", "dep:http-body-util", "dep:hyper", "dep:hyper-rustls", "dep:hyper-util", "dep:tonic-web", "dep:zeroize"]
 voting-test-fixtures = ["voting", "zcash_voting/test-fixtures"]
+# Test-only entry points that panic on purpose, used by the host to prove that a panic arrives as
+# `SESSION_POISONED` instead of killing the process. Never enable this in a shipped build.
+panic-harness = []
 # FROST Secure Vault. Off by default so the shipping wallet is unchanged; enabling it proves the
 # protocol crates link and feature-unify with the wallet's threaded wasm configuration.
 frost-vault = [

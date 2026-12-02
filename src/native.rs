@@ -62,6 +62,11 @@ enum Call {
         #[serde(default)]
         zero_indexer_options: Value,
     },
+    #[cfg(feature = "panic-harness")]
+    PanicHarness {
+        /// 0 panics on the calling thread, 1 panics on a rayon proof thread.
+        mode: u8,
+    },
     WalletClose,
     Wallet {
         call: WalletCall,
@@ -279,6 +284,21 @@ fn session(sessions: &mut BTreeMap<u64, Session>, handle: u64) -> Result<&mut Se
 
 async fn dispatch(sessions: &mut BTreeMap<u64, Session>, handle: u64, call: Call) -> Result<Value, Failure> {
     match call {
+        // Reachable only through the C ABI with the `panic-harness` feature; the host calls this on a
+        // live handle to check that `guarded_run` turns the panic into `SESSION_POISONED`.
+        #[cfg(feature = "panic-harness")]
+        Call::PanicHarness { mode } => match mode {
+            0 => panic!("panic harness: calling thread"),
+            #[cfg(feature = "voting")]
+            1 => {
+                use zcash_voting::{VotingError, proof_executor::ProofExecutor};
+                let _: Result<(), VotingError> = crate::voting::proof_executor::RayonProofExecutor
+                    .prove((), |_| -> Result<(), VotingError> { panic!("panic harness: proof thread") })
+                    .await;
+                Ok(Value::Null)
+            }
+            _ => Err(Failure::new("INVALID_REQUEST", "panic harness mode must be 0 (or 1 with voting)")),
+        },
         Call::WalletOpen {
             network,
             lightwalletd_url,
@@ -515,5 +535,17 @@ mod tests {
             .expect_err("a plain error is passed through");
         assert_eq!(failure.0["code"], "INVALID_REQUEST");
         assert!(sessions.contains_key(&7), "an ordinary error is not a reason to discard the session");
+    }
+
+    /// The harness is a request variant, not a separate export, so this is what a host sends. Kept out
+    /// of every build that does not ask for the feature: an unknown method is an `INVALID_REQUEST`.
+    #[test]
+    fn the_panic_harness_is_absent_unless_requested() {
+        let request = r#"{"method": "panic_harness", "mode": 0}"#;
+        let parsed = serde_json::from_str::<Call>(request);
+        #[cfg(feature = "panic-harness")]
+        assert!(parsed.is_ok(), "with the feature the method has to parse");
+        #[cfg(not(feature = "panic-harness"))]
+        assert!(parsed.is_err(), "without the feature the method must not exist");
     }
 }
