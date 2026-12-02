@@ -39,7 +39,7 @@ asserts the default feature set stays empty. With the harness build:
 
 - `panicHarness()` (UniFFI) panics and must come back to Swift as an error;
 - `{"method":"panic_harness","mode":0}` on an open wallet panics on the calling thread and must return
-  `SESSION_POISONED` with `may_have_broadcast: true` for send-class calls;
+  `SESSION_POISONED` (no `may_have_broadcast`: the harness is not a send-class call);
 - mode `1` panics on a rayon proof thread instead.
 
 ## Dependency set
