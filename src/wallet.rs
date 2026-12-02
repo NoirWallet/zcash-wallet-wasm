@@ -478,43 +478,84 @@ pub trait WalletChainRevision {
 /// Where the native entry point hangs the "save the wallet now" callback. The wallet does not own
 /// persistence: the host does, and a save has to start from the wallet side at exactly one point —
 /// right before transactions are submitted, once they are already recorded locally.
+///
+/// Missing plumbing is an error, never a silent pass: a transaction that reaches the network without a
+/// snapshot the host has accepted is exactly the state this module exists to prevent.
 #[cfg(all(feature = "native-sdk", not(target_arch = "wasm32")))]
 pub(crate) mod durability {
     use std::cell::Cell;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[derive(Debug, PartialEq, Eq)]
+    pub(crate) enum CheckpointError {
+        /// No callback on this call, or no hook on this thread.
+        NotProvided,
+        /// The host was asked and refused.
+        Rejected,
+    }
 
     thread_local! {
         // A plain function pointer: it reads the per-call host context at call time, so no closure
         // has to be kept alive across calls or copied when the wallet is cloned.
-        static HOOK: Cell<Option<fn(&[u8]) -> bool>> = const { Cell::new(None) };
+        static HOOK: Cell<Option<fn(&[u8]) -> Result<(), CheckpointError>>> = const { Cell::new(None) };
     }
 
-    pub(crate) fn install(hook: fn(&[u8]) -> bool) {
+    // Set once the C entry point opens a wallet. Process-wide on purpose: a caller that breaks the
+    // one-thread rule loses the thread-local hook, and that has to be an error rather than a pass.
+    static REQUIRED: AtomicBool = AtomicBool::new(false);
+
+    pub(crate) fn install(hook: fn(&[u8]) -> Result<(), CheckpointError>) {
         HOOK.with(|slot| slot.set(Some(hook)));
     }
 
-    /// True when there is nothing to save or the host accepted the snapshot.
-    pub(crate) fn checkpoint(bytes: &[u8]) -> bool {
-        HOOK.with(|slot| slot.get()).is_none_or(|hook| hook(bytes))
+    /// From this point on every submit needs a snapshot the host accepted.
+    pub(crate) fn require_snapshot() {
+        REQUIRED.store(true, Ordering::Relaxed);
+    }
+
+    /// Tests run in one process: whichever test flips the requirement has to flip it back, or every
+    /// later test in the binary would start demanding a snapshot.
+    #[cfg(test)]
+    pub(crate) fn reset_requirement() {
+        REQUIRED.store(false, Ordering::Relaxed);
+    }
+
+    pub(crate) fn checkpoint(bytes: &[u8]) -> Result<(), CheckpointError> {
+        if !REQUIRED.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        match HOOK.with(|slot| slot.get()) {
+            None => Err(CheckpointError::NotProvided),
+            Some(hook) => hook(bytes),
+        }
     }
 
     #[cfg(test)]
     mod tests {
         use super::*;
 
-        #[test]
-        fn no_hook_accepts_the_snapshot() {
-            HOOK.with(|slot| slot.set(None));
-            assert!(checkpoint(b"bytes"));
+        fn accept(_: &[u8]) -> Result<(), CheckpointError> {
+            Ok(())
         }
 
+        fn refuse(_: &[u8]) -> Result<(), CheckpointError> {
+            Err(CheckpointError::Rejected)
+        }
+
+        /// One test for the whole state machine: `REQUIRED` is process-wide, so separate tests would
+        /// race over it.
         #[test]
-        fn a_refusing_hook_blocks_the_snapshot() {
-            fn refuse(_: &[u8]) -> bool {
-                false
-            }
-            install(refuse);
-            assert!(!checkpoint(b"bytes"));
+        fn a_snapshot_is_required_once_a_wallet_is_open() {
             HOOK.with(|slot| slot.set(None));
+            assert_eq!(checkpoint(b"bytes"), Ok(()), "nothing is required until a wallet is opened");
+            require_snapshot();
+            assert_eq!(checkpoint(b"bytes"), Err(CheckpointError::NotProvided), "a missing hook must not pass");
+            install(accept);
+            assert_eq!(checkpoint(b"bytes"), Ok(()));
+            install(refuse);
+            assert_eq!(checkpoint(b"bytes"), Err(CheckpointError::Rejected), "a host refusal must not pass");
+            HOOK.with(|slot| slot.set(None));
+            reset_requirement();
         }
     }
 }
@@ -535,8 +576,10 @@ impl<P: Parameters> Snapshot for MemoryWalletDb<P> {
                 .try_reserve_exact(encoded_len)
                 .map_err(|e| Error::Generic(format!("Failed to allocate {encoded_len} bytes for wallet database serialization: {e}")))?;
             self.encode(&mut bytes)?;
-            if !durability::checkpoint(&bytes) {
-                return Err(Error::Generic("could not save the wallet before submitting the transaction".into()));
+            match durability::checkpoint(&bytes) {
+                Ok(()) => {}
+                Err(durability::CheckpointError::NotProvided) => return Err(Error::CheckpointRequired),
+                Err(durability::CheckpointError::Rejected) => return Err(Error::CheckpointRejected),
             }
         }
         Ok(())
@@ -1860,6 +1903,41 @@ mod tests {
 
     fn txid(value: u8) -> TxId {
         TxId::from_bytes([value; 32])
+    }
+
+    /// The real path: the database encodes itself, and a refusal stops it before anything is sent.
+    #[test]
+    #[cfg(all(feature = "native-sdk", not(target_arch = "wasm32")))]
+    fn saving_a_snapshot_uses_the_host_callback_and_reports_a_refusal() {
+        use super::Snapshot;
+        use super::durability::{self, CheckpointError};
+
+        fn reject(_: &[u8]) -> Result<(), CheckpointError> {
+            Err(CheckpointError::Rejected)
+        }
+
+        let db = super::MemoryWalletDb::new(crate::Network::TestNetwork, 100);
+        durability::require_snapshot();
+        durability::install(reject);
+        assert!(matches!(db.save(), Err(super::Error::CheckpointRejected)), "a refusal has to stop the save");
+        durability::install(|_| Ok(()));
+        assert!(db.save().is_ok(), "an accepted snapshot lets the send continue");
+        durability::reset_requirement();
+    }
+
+    /// `save()` has to run before the transactions are even loaded: loading is cheap, but the ordering
+    /// is the whole point — a submission must never start without an accepted snapshot.
+    #[test]
+    #[cfg(all(feature = "native-sdk", not(target_arch = "wasm32")))]
+    fn the_snapshot_is_taken_before_transactions_are_loaded() {
+        let source = include_str!("wallet.rs");
+        let function = source
+            .split("async fn submit_stored_transfer_transactions")
+            .nth(1)
+            .expect("the submit function moved; update this test");
+        let save = function.find("save()?").expect("the submit function must save first");
+        let load = function.find("load_stored_transfer_transactions").expect("it must still load by txid");
+        assert!(save < load, "the snapshot has to be taken before the transactions are loaded");
     }
 
     #[test]

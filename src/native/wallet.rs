@@ -252,6 +252,22 @@ pub(super) enum WalletCall {
 }
 
 impl WalletCall {
+    /// The calls that can put a transaction on the network. A panic while running one of these leaves
+    /// the submission outcome unknown, and the caller has to reconcile before retrying.
+    pub(super) fn may_submit_transaction(&self) -> bool {
+        matches!(
+            self,
+            Self::OneclickPcztTransfer { .. }
+                | Self::OneclickTransfer { .. }
+                | Self::OneclickPcztTransparentTransfer { .. }
+                | Self::OneclickPcztShield { .. }
+                | Self::PcztProveAndSend { .. }
+                | Self::OneclickPcztTransferDynamicFee { .. }
+                | Self::OneclickPcztTransparentTransferDynamicFee { .. }
+                | Self::OneclickPcztShieldDynamicFee { .. }
+        )
+    }
+
     pub(super) async fn run(self, wallet: &mut WebWallet) -> Result<Value, Failure> {
         match self {
             Self::SetZeroIndexerOptions { options } => encode(wallet.set_zero_indexer_options(options)?),

@@ -217,6 +217,14 @@ impl VotingCall {
 
 struct Failure(Value);
 
+impl Call {
+    /// True for the requests that can reach the network, so a panic can be reported as "the
+    /// submission outcome is unknown" instead of as a plain, retryable failure.
+    fn may_submit_transaction(&self) -> bool {
+        matches!(self, Self::Wallet { call } if call.may_submit_transaction())
+    }
+}
+
 impl Failure {
     fn new(code: &str, message: &str) -> Self {
         Self(json!({ "code": code, "message": message }))
@@ -229,6 +237,8 @@ impl From<Error> for Failure {
             Error::TransactionSubmissionUnknown { txid, .. } => Self(json!({
                 "code": "TRANSACTION_SUBMISSION_UNKNOWN", "txId": txid, "message": error.to_string()
             })),
+            Error::CheckpointRequired => Self::new("CHECKPOINT_REQUIRED", &error.to_string()),
+            Error::CheckpointRejected => Self::new("CHECKPOINT_REJECTED", &error.to_string()),
             Error::HistoryQueryStale => Self::new("HISTORY_QUERY_STALE", &error.to_string()),
             Error::SpendabilityMetadataIncomplete { .. } => Self::new("WALLET_SPENDABILITY_INCONSISTENT", &error.to_string()),
             Error::InsufficientTransferFunds(_) => Self::new("INSUFFICIENT_TRANSFER_FUNDS", &error.to_string()),
@@ -246,7 +256,12 @@ impl From<Error> for Failure {
 /// A panic can leave the session's Rust-side state half-updated (locks, partial writes, a queue mid-update), so the
 /// session is removed rather than reused. Reopening the wallet is the only safe continuation. The error carries a
 /// fixed message: nothing about the request, the keys or the wallet is copied into it.
-fn guarded_run<V, T>(sessions: &mut BTreeMap<u64, V>, handle: u64, call: impl FnOnce(&mut BTreeMap<u64, V>) -> Result<T, Failure>) -> Result<T, Failure> {
+fn guarded_run<V, T>(
+    sessions: &mut BTreeMap<u64, V>,
+    handle: u64,
+    may_have_broadcast: bool,
+    call: impl FnOnce(&mut BTreeMap<u64, V>) -> Result<T, Failure>,
+) -> Result<T, Failure> {
     // The closure needs `&mut`, and the map is still needed afterwards to drop the session, so it is moved out
     // and put back on both paths.
     let mut map = std::mem::take(sessions);
@@ -259,10 +274,18 @@ fn guarded_run<V, T>(sessions: &mut BTreeMap<u64, V>, handle: u64, call: impl Fn
         Err(_) => {
             map.remove(&handle);
             *sessions = map;
-            Err(Failure::new(
-                "SESSION_POISONED",
-                "The wallet session was discarded after an internal error; reopen the wallet",
-            ))
+            Err({
+                let mut failure = Failure::new(
+                    "SESSION_POISONED",
+                    "The wallet session was discarded after an internal error; reopen the wallet",
+                );
+                // Only a send-class call can have reached the network; the flag carries no wallet data,
+                // so it is safe to add to the fixed message.
+                if may_have_broadcast {
+                    failure.0["may_have_broadcast"] = Value::Bool(true);
+                }
+                failure
+            })
         }
     }
 }
@@ -316,6 +339,7 @@ async fn dispatch(sessions: &mut BTreeMap<u64, Session>, handle: u64, call: Call
                 zero_indexer_options,
             )?;
             crate::wallet::durability::install(persist_wallet_checkpoint);
+            crate::wallet::durability::require_snapshot();
             static NEXT_HANDLE: AtomicU64 = AtomicU64::new(1);
             let id = NEXT_HANDLE
                 .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
@@ -426,9 +450,18 @@ thread_local! {
 
 /// The wallet's durability hook. Before a transaction is submitted the wallet asks for a snapshot to
 /// be saved; `revision = 0` marks the wallet database, which is what the host stores as its last
-/// known state. No registered host callback means there is nothing to save.
-fn persist_wallet_checkpoint(bytes: &[u8]) -> bool {
-    CHECKPOINT.with(|current| current.get().is_none() || persist_checkpoint(bytes, 0))
+/// known state. A call without a registered callback refuses: submitting is not allowed when the
+/// caller cannot take the snapshot.
+fn persist_wallet_checkpoint(bytes: &[u8]) -> Result<(), crate::wallet::durability::CheckpointError> {
+    use crate::wallet::durability::CheckpointError;
+    CHECKPOINT.with(|current| match current.get() {
+        None => Err(CheckpointError::NotProvided),
+        Some((callback, context)) => {
+            // The host keeps the callback and its context valid until zcash_wallet_call returns.
+            let accepted = unsafe { callback(bytes.as_ptr(), bytes.len(), 0, context) == 0 };
+            if accepted { Ok(()) } else { Err(CheckpointError::Rejected) }
+        }
+    })
 }
 
 fn persist_checkpoint(bytes: &[u8], revision: u64) -> bool {
@@ -478,7 +511,7 @@ pub unsafe extern "C" fn zcash_wallet_call(handle: u64, json: *const u8, len: us
             .map_err(|_| Failure::new("OPERATION_IN_PROGRESS", "Wallet calls cannot be reentered"))?;
         // The caller owns the input bytes and keeps them valid throughout this call.
         let bytes = unsafe { std::slice::from_raw_parts(json, len) };
-        let call = serde_json::from_slice(bytes).map_err(|_| Failure::new("INVALID_REQUEST", "Invalid wallet method or arguments"))?;
+        let call: Call = serde_json::from_slice(bytes).map_err(|_| Failure::new("INVALID_REQUEST", "Invalid wallet method or arguments"))?;
         static RUNTIME: OnceLock<Result<tokio::runtime::Runtime, std::io::Error>> = OnceLock::new();
         let runtime = RUNTIME
             .get_or_init(|| tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build())
@@ -493,7 +526,10 @@ pub unsafe extern "C" fn zcash_wallet_call(handle: u64, json: *const u8, len: us
                 }
             }
             let _guard = ClearCheckpoint(current);
-            guarded_run(&mut sessions, handle, |sessions| runtime.block_on(dispatch(sessions, handle, call)))
+            let may_have_broadcast = call.may_submit_transaction();
+            guarded_run(&mut sessions, handle, may_have_broadcast, |sessions| {
+                runtime.block_on(dispatch(sessions, handle, call))
+            })
         })
     });
     NativeBuffer::response(outcome)
@@ -515,9 +551,10 @@ mod tests {
     #[test]
     fn a_panicking_call_discards_the_session() {
         let mut sessions: BTreeMap<u64, u8> = BTreeMap::from([(7, 1)]);
-        let failure = guarded_run(&mut sessions, 7, |_| -> Result<(), Failure> { panic!("deliberate") })
+        let failure = guarded_run(&mut sessions, 7, true, |_| -> Result<(), Failure> { panic!("deliberate") })
             .expect_err("a panic must come back as an error, not as a process exit");
         assert_eq!(failure.0["code"], "SESSION_POISONED");
+        assert_eq!(failure.0["may_have_broadcast"], true, "a send-class call must say the submission is unknown");
         assert_eq!(
             failure.0["message"], "The wallet session was discarded after an internal error; reopen the wallet",
             "the message must be fixed text, so nothing from the request or the wallet can leak through it"
@@ -528,7 +565,7 @@ mod tests {
     #[test]
     fn a_successful_call_keeps_the_session_and_its_state() {
         let mut sessions: BTreeMap<u64, u8> = BTreeMap::from([(7, 1)]);
-        let result = guarded_run(&mut sessions, 7, |map| -> Result<(), Failure> {
+        let result = guarded_run(&mut sessions, 7, false, |map| -> Result<(), Failure> {
             *map.get_mut(&7).expect("the session is present") = 2;
             Ok(())
         });
@@ -539,10 +576,23 @@ mod tests {
     #[test]
     fn a_failed_call_keeps_the_session() {
         let mut sessions: BTreeMap<u64, u8> = BTreeMap::from([(7, 1)]);
-        let failure = guarded_run(&mut sessions, 7, |_| -> Result<(), Failure> { Err(Failure::new("INVALID_REQUEST", "nope")) })
-            .expect_err("a plain error is passed through");
+        let failure = guarded_run(&mut sessions, 7, false, |_| -> Result<(), Failure> {
+            Err(Failure::new("INVALID_REQUEST", "nope"))
+        })
+        .expect_err("a plain error is passed through");
         assert_eq!(failure.0["code"], "INVALID_REQUEST");
         assert!(sessions.contains_key(&7), "an ordinary error is not a reason to discard the session");
+    }
+
+    #[test]
+    fn only_send_class_calls_may_have_broadcast() {
+        let send: Call =
+            serde_json::from_str(r#"{"method": "wallet", "call": {"method": "pczt_prove_and_send", "pczt": []}}"#).expect("a send-class request parses");
+        assert!(send.may_submit_transaction());
+        let read: Call = serde_json::from_str(r#"{"method": "wallet", "call": {"method": "get_wallet_summary"}}"#).expect("a read-only request parses");
+        assert!(!read.may_submit_transaction());
+        let other: Call = serde_json::from_str(r#"{"method": "wallet_close"}"#).expect("wallet_close parses");
+        assert!(!other.may_submit_transaction());
     }
 
     /// The harness is a request variant, not a separate export, so this is what a host sends. Kept out

@@ -99,6 +99,10 @@ pub enum Error {
     PcztCombine(String),
     #[error("An generic error occurred: {0}")]
     Generic(String),
+    #[error("The wallet will not submit a transaction unless the caller accepts a snapshot first")]
+    CheckpointRequired,
+    #[error("The caller rejected the snapshot taken before submitting a transaction")]
+    CheckpointRejected,
 
     #[error("Failed to sign Pczt: {0}")]
     PcztSign(String),
