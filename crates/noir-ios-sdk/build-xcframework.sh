@@ -23,6 +23,18 @@ if [ -n "$(git status --porcelain)" ]; then
 fi
 echo "building from $source_revision"
 
+# A build must not modify tracked files: if it does, the artifacts cannot be attributed to a commit.
+# `librustzcash`'s proto build is opt-in (`ZCASH_REGEN_PROTO`) precisely so this stays true.
+expect_clean() {
+  local changed
+  changed=$(git status --porcelain -- ':!crates/noir-ios-sdk/dist')
+  if [ -n "$changed" ]; then
+    echo "error: the build modified tracked files:" >&2
+    echo "$changed" >&2
+    exit 1
+  fi
+}
+
 for target in "$DEVICE" "$SIM"; do
   cargo build --release --lib --locked --target "$target"
 done
@@ -40,7 +52,7 @@ cargo run --release --locked --manifest-path ../noir-mobile/Cargo.toml --feature
 HDR=$STAGE/headers
 mkdir -p "$HDR"
 cp "$STAGE/generated"/*.h "$HDR"/
-cp ../native/include/zcash_wallet.h "$HDR"/
+cp ../../native/include/zcash_wallet.h "$HDR"/
 {
   echo "module noir_coreFFI {"
   echo '    header "noir_coreFFI.h"'
@@ -63,6 +75,8 @@ xcodebuild -create-xcframework \
 
 mkdir -p "$STAGE/Swift"
 cp "$STAGE/generated"/*.swift "$STAGE/Swift/"
+
+expect_clean
 
 # Everything exists: swap it into place.
 rm -rf dist

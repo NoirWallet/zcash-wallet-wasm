@@ -18,17 +18,19 @@ const PROPOSAL_PROTO: &str = "proto/proposal.proto";
 const SERVICE_PROTO: &str = "proto/service.proto";
 
 fn main() -> io::Result<()> {
-    // - We don't include the proto files in releases so that downstreams do not need to
-    //  regenerate the bindings even if protoc is present.
+    // - Regeneration is opt-in through `ZCASH_REGEN_PROTO`: a normal build must not rewrite
+    //  files that are tracked by git, otherwise the artifact cannot be attributed to a commit.
     // - We check for the existence of protoc in the same way as prost_build, so that
-    //   people building from source do not need to have protoc installed. If they make
-    //   changes to the proto files, the discrepancy will be caught by CI.
+    //   people building from source do not need to have protoc installed. Set
+    //   `ZCASH_REGEN_PROTO=1` and rerun after changing a `.proto` file; the result is what
+    //   gets committed.
     // - We don't build on Windows because the protobufs are symlinks to the actual files,
     //   which don't resolve by default in Windows clones of the git repository. This can
     //   be worked around with `git config core.symlinks true` but that's additional
     //   hassle, and it's easier to just make any protobuf updates on *nix dev machines.
     #[cfg(not(windows))]
-    if Path::new(COMPACT_FORMATS_PROTO).exists()
+    if env::var_os("ZCASH_REGEN_PROTO").is_some()
+        && Path::new(COMPACT_FORMATS_PROTO).exists()
         && env::var_os("PROTOC")
             .map(PathBuf::from)
             .or_else(|| which::which("protoc").ok())
