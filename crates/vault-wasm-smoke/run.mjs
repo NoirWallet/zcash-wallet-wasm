@@ -8,14 +8,16 @@
 // Usage: node run.mjs   (after `cargo build --release --target wasm32-unknown-unknown`)
 
 import { readFile } from "node:fs/promises";
+import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
 
 const here = dirname(fileURLToPath(import.meta.url));
-const wasmPath = join(
-  here,
-  "target/wasm32-unknown-unknown/release/vault_wasm_smoke.wasm",
-);
+// `make test-frost` builds every suite into one shared target dir, so honour it when set.
+const targetDir = process.env.CARGO_TARGET_DIR
+  ? resolve(process.cwd(), process.env.CARGO_TARGET_DIR)
+  : join(here, "target");
+const wasmPath = join(targetDir, "wasm32-unknown-unknown/release/vault_wasm_smoke.wasm");
 
 const bytes = await readFile(wasmPath);
 
@@ -29,7 +31,35 @@ const memory = new WebAssembly.Memory({
   shared: true,
 });
 
-const { instance } = await WebAssembly.instantiate(bytes, { env: { memory } });
+// `getrandom`'s `js` feature links wasm-bindgen into this cdylib, so rustc emits the wasm-bindgen
+// externref transform as imports. A build that goes through `wasm-bindgen` or `wasm-pack` rewrites
+// them away; this script instantiates the module directly, so it supplies stubs that throw if the
+// smoke crate ever reaches them. None of the exported checks need randomness.
+const unexpected = (namespace) =>
+  new Proxy(
+    {},
+    {
+      get: (_target, name) => () => {
+        throw new Error(`${namespace}.${String(name)} was called; the smoke crate must not need it`);
+      },
+    },
+  );
+const imports = {
+  env: { memory },
+  __wbindgen_externref_xform__: {
+    // Asked for once while the module is initialised; a zero table end means "no externrefs".
+    __wbindgen_externref_statics_end: () => 0,
+    __wbindgen_externref_table_grow: () => {
+      throw new Error("the smoke crate must not grow the externref table");
+    },
+    __wbindgen_externref_table_set_null: () => {
+      throw new Error("the smoke crate must not write the externref table");
+    },
+  },
+  __wbindgen_placeholder__: unexpected("__wbindgen_placeholder__"),
+};
+
+const { instance } = await WebAssembly.instantiate(bytes, imports);
 const e = instance.exports;
 
 let failures = 0;
@@ -41,15 +71,16 @@ function check(name, actual, expected) {
   );
 }
 
-// Declared imports are part of the contract. Anything beyond the shared memory the linker flags
-// demand would be a deployment surprise, so list them rather than ignore them.
-const imports = WebAssembly.Module.imports(new WebAssembly.Module(bytes));
+// Declared imports are part of the contract. Anything beyond the shared memory and the wasm-bindgen
+// glue that `getrandom`'s `js` feature drags in would be a deployment surprise, so list them rather
+// than ignore them.
+const declared = WebAssembly.Module.imports(new WebAssembly.Module(bytes));
 check(
-  "imports are only the shared memory",
-  imports.length === 1 &&
-    imports[0].module === "env" &&
-    imports[0].name === "memory" &&
-    imports[0].kind === "memory",
+  "imports are the shared memory plus wasm-bindgen glue",
+  declared.filter((i) => !i.module.startsWith("__wbindgen")).length === 1 &&
+    declared[0].module === "env" &&
+    declared[0].name === "memory" &&
+    declared[0].kind === "memory",
   true,
 );
 

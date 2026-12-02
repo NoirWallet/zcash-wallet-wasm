@@ -1,7 +1,7 @@
 build: lint build-wasm
 
 test-native:
-	cargo test --package zcash-wallet-wasm --target x86_64-unknown-linux-gnu
+	cargo test --package zcash-wallet-wasm --target x86_64-unknown-linux-gnu --features native-sdk
 
 build-wasm:
 	wasm-pack build --target web --release --out-dir pkg --features wasm-parallel -Z build-std=panic_abort,std
@@ -51,13 +51,13 @@ test-frost:
 	CARGO_TARGET_DIR=target/frost-tests cargo test --target x86_64-unknown-linux-gnu --manifest-path crates/vault-deposit/Cargo.toml
 	CARGO_TARGET_DIR=target/frost-tests cargo test --target x86_64-unknown-linux-gnu --manifest-path crates/vault-pczt/Cargo.toml
 	CARGO_TARGET_DIR=target/frost-tests cargo test --target x86_64-unknown-linux-gnu --manifest-path crates/vault-flow-tests/Cargo.toml
-	CARGO_TARGET_DIR=target/frost-tests cargo build --release --target wasm32-unknown-unknown --manifest-path crates/vault-wasm-smoke/Cargo.toml
-	node crates/vault-wasm-smoke/run.mjs
+	CARGO_TARGET_DIR=target/frost-tests cargo build --release --target wasm32-unknown-unknown -Z build-std=panic_abort,std --manifest-path crates/vault-wasm-smoke/Cargo.toml
+	CARGO_TARGET_DIR=target/frost-tests node crates/vault-wasm-smoke/run.mjs
 
 # The vault JS API on its own, as a node package, plus the JS checks that drive it. Fast (~15 s),
 # unlike the wallet bundle, so this is the loop to use while working on the vault layer.
 build-vault-wasm:
-	cd crates/vault-wasm && wasm-pack build --target nodejs --release --out-dir pkg-node --features test-fixtures
+	cd crates/vault-wasm && wasm-pack build --target nodejs --release --out-dir pkg-node --features test-fixtures -Z build-std=panic_abort,std
 
 test-vault-wasm: build-vault-wasm
 	node crates/vault-wasm/test/basic.mjs
