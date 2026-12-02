@@ -2000,9 +2000,9 @@ dependencies = [
 
 [[package]]
 name = "incrementalmerkletree"
-version = "0.9.1"
+version = "0.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "54fe6acabe6e60d25e1fd7bb05c587c03332401d282710418c678b42f749524c"
+checksum = "c3b0c166f7f34e02988f84a7bed22be9707b1569acc6aeb3afaf34152d0e0400"
 dependencies = [
  "either",
 ]
@@ -2454,7 +2454,7 @@ dependencies = [
  "halo2_poseidon",
  "halo2_proofs",
  "hex",
- "incrementalmerkletree 0.9.1",
+ "incrementalmerkletree 0.9.0",
  "lazy_static",
  "memuse",
  "nonempty",
@@ -3370,7 +3370,7 @@ dependencies = [
  "groth16",
  "group 0.14.0",
  "hex",
- "incrementalmerkletree 0.9.1",
+ "incrementalmerkletree 0.9.0",
  "jubjub 0.11.1",
  "lazy_static",
  "memuse",
@@ -3645,9 +3645,9 @@ dependencies = [
 
 [[package]]
 name = "shardtree"
-version = "0.7.1"
+version = "0.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8147447aed7be4736e271825b8c3a4432efb7182e71363169b572371ddef452e"
+checksum = "9cc96e9b6b1c307749019e7e2cf9dd29881b1928ce6866e3702a02a4800aa345"
 dependencies = [
  "bitflags",
  "either",
@@ -3657,13 +3657,13 @@ dependencies = [
 
 [[package]]
 name = "shardtree"
-version = "0.8.1"
+version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2b6f44ddc4e53f8ca38eda7a876659da6559858cc58b2b4c827710e1ff079e25"
+checksum = "211c5ae6ff1fda9efe2cd8b90737744b3b3989f98740319284946bf110b862ed"
 dependencies = [
  "bitflags",
  "either",
- "incrementalmerkletree 0.9.1",
+ "incrementalmerkletree 0.9.0",
  "tracing",
 ]
 
@@ -4653,7 +4653,7 @@ version = "0.8.1"
 dependencies = [
  "imt-tree",
  "incrementalmerkletree 0.8.2",
- "shardtree 0.7.1",
+ "shardtree 0.7.0",
  "voting-crypto-deps",
 ]
 
@@ -4690,7 +4690,7 @@ dependencies = [
  "halo2_gadgets",
  "halo2_poseidon",
  "halo2_proofs",
- "incrementalmerkletree 0.9.1",
+ "incrementalmerkletree 0.9.0",
  "orchard",
  "pasta_curves 0.6.1",
  "rand 0.10.3",
@@ -5184,7 +5184,7 @@ dependencies = [
  "group 0.14.0",
  "hex",
  "hyper-util",
- "incrementalmerkletree 0.9.1",
+ "incrementalmerkletree 0.9.0",
  "memuse",
  "nonempty",
  "orchard",
@@ -5199,7 +5199,7 @@ dependencies = [
  "secp256k1",
  "secrecy 0.8.0",
  "serde",
- "shardtree 0.8.1",
+ "shardtree 0.8.0",
  "subtle",
  "time",
  "tonic",
@@ -5229,7 +5229,7 @@ dependencies = [
  "byteorder",
  "bytes",
  "group 0.14.0",
- "incrementalmerkletree 0.9.1",
+ "incrementalmerkletree 0.9.0",
  "jubjub 0.11.1",
  "nonempty",
  "orchard",
@@ -5240,7 +5240,7 @@ dependencies = [
  "secp256k1",
  "secrecy 0.8.0",
  "serde",
- "shardtree 0.8.1",
+ "shardtree 0.8.0",
  "static_assertions",
  "subtle",
  "thiserror 1.0.69",
@@ -5271,7 +5271,7 @@ dependencies = [
  "document-features",
  "group 0.14.0",
  "hex",
- "incrementalmerkletree 0.9.1",
+ "incrementalmerkletree 0.9.0",
  "jubjub 0.11.1",
  "maybe-rayon",
  "nonempty",
@@ -5288,7 +5288,7 @@ dependencies = [
  "schemerz-rusqlite",
  "secp256k1",
  "secrecy 0.8.0",
- "shardtree 0.8.1",
+ "shardtree 0.8.0",
  "static_assertions",
  "subtle",
  "time",
@@ -5374,12 +5374,12 @@ dependencies = [
  "blake2b_simd",
  "corez",
  "getset",
- "incrementalmerkletree 0.9.1",
+ "incrementalmerkletree 0.9.0",
  "libm",
  "orchard",
  "pczt",
  "rand_core 0.10.1",
- "shardtree 0.8.1",
+ "shardtree 0.8.0",
  "zcash_client_backend",
  "zcash_keys",
  "zcash_primitives",
@@ -5397,7 +5397,7 @@ dependencies = [
  "equihash",
  "ff 0.14.0",
  "hex",
- "incrementalmerkletree 0.9.1",
+ "incrementalmerkletree 0.9.0",
  "jubjub 0.11.1",
  "memuse",
  "nonempty",

@@ -59,6 +59,12 @@ test-frost:
 build-vault-wasm:
 	cd crates/vault-wasm && wasm-pack build --target nodejs --release --out-dir pkg-node --features test-fixtures -Z build-std=panic_abort,std
 
+# The vault smoke and signer suites already run under the merged dependency set; this runs the phone
+# side of the cross-device interop script against a copy of the signer crate that uses the merged lock.
+# The extension half needs the extension repository (esbuild + its TypeScript), passed via NOIR_WASM_DIR.
+test-interop-merged: build-all-wasm
+	./crates/noir-ios-sdk/interop-with-merged-lock.sh
+
 test-vault-wasm: build-vault-wasm
 	node crates/vault-wasm/test/basic.mjs
 	node crates/vault-wasm/test/device-view.mjs

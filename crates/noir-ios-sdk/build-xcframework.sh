@@ -36,7 +36,9 @@ echo "building from $source_revision"
 # `librustzcash`'s proto build is opt-in (`ZCASH_REGEN_PROTO`) precisely so this stays true.
 expect_clean() {
   local changed
-  changed=$(git status --porcelain -- ':!crates/noir-ios-sdk/dist')
+  # Only tracked files matter: a developer's leftover untracked artifact directory is not a reason to
+  # reject the build, and `dist*` is written by this script anyway.
+  changed=$(git status --porcelain --untracked-files=no -- ':!crates/noir-ios-sdk/dist' ':!crates/noir-ios-sdk/dist-harness')
   if [ -n "$changed" ]; then
     echo "error: the build modified tracked files:" >&2
     echo "$changed" >&2

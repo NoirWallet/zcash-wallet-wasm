@@ -11,7 +11,7 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 
-TARGET=${1:-}
+TARGET=${1:-$(RUSTUP_TOOLCHAIN=nightly-2026-10-20 rustc -vV | sed -n 's/^host: //p')}
 SOURCE=../noir-mobile
 WORK=$SOURCE-merged-test
 TOOLCHAIN=nightly-2026-10-20
@@ -39,11 +39,11 @@ PY
 cp Cargo.lock "$WORK/Cargo.lock"
 rm -f "$WORK/Cargo.lock.orig"
 
-echo "signer tests with the merged lock and $TOOLCHAIN${TARGET:+, target $TARGET}"
+echo "signer tests with the merged lock and $TOOLCHAIN, target $TARGET"
 # The signer's toolchain file pins 1.90.0, which cannot build the merged graph (it needs 1.97), so the
 # repository nightly is selected explicitly. `--locked` cannot be used: adding the patch entries makes
 # cargo re-resolve a few packages, and the report below is what shows whether that mattered.
-RUSTUP_TOOLCHAIN=$TOOLCHAIN cargo test --release --offline --manifest-path "$WORK/Cargo.toml" ${TARGET:+--target "$TARGET"}
+RUSTUP_TOOLCHAIN=$TOOLCHAIN cargo test --release --offline --target "$TARGET" --manifest-path "$WORK/Cargo.toml"
 
 python3 - "$WORK/Cargo.lock" Cargo.lock <<'PY'
 import re

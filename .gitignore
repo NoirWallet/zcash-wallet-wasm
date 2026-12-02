@@ -16,6 +16,8 @@ CLAUDE.md
 # The migrated mobile crate builds its own artifacts here.
 /crates/noir-mobile/target
 /crates/noir-ios-sdk/target
+# The signer's build script writes its own artifacts here.
+/crates/noir-mobile/dist
 /crates/noir-ios-sdk/dist
 /crates/noir-ios-sdk/dist-harness
 /crates/noir-mobile-merged-test/
