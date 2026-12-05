@@ -1,9 +1,9 @@
 # noir-core (mobile binding layer)
 
-The Rust core of the iOS signer, exposed to Swift through UniFFI. **It does not implement the protocol**: the
-envelope, DKG rounds, Noise channel, signing session, share backup, transaction gate and review all live in the
-shared crates in this repository. What remains here is FFI mapping plus platform concerns (memory hardening,
-password-encrypted backup files, UR animated QR).
+The Rust core of the iOS and Android signers, exposed to Swift and Kotlin through UniFFI. The shared crates
+provide the envelope, DKG rounds, Noise channel, signing session, share backup, transaction gate, and review.
+This crate handles FFI mapping, memory hardening, password-encrypted backup files, animated QR codes, and the
+Android password verifier, device identity, and recovery handshake.
 
 | Dependency | What it provides |
 | --- | --- |
@@ -22,6 +22,27 @@ password-encrypted backup files, UR animated QR).
 macOS + Xcode required. The Rust toolchain is pinned by `rust-toolchain.toml`; **do not** switch this crate to the
 repository's nightly. This crate goes through UniFFI's unwinding path and has nothing to do with the wasm build
 configuration.
+
+### Android
+
+Build on x86_64 Linux or macOS with Python 3, Rust 1.90.0, and NDK 28.2.13676358. The signer uses Android API 31.
+
+```sh
+rustup toolchain install 1.90.0
+rustup target add --toolchain 1.90.0 aarch64-linux-android x86_64-linux-android
+sdkmanager 'ndk;28.2.13676358'
+ANDROID_NDK_HOME="$ANDROID_SDK_ROOT/ndk/28.2.13676358" ./build-android.sh
+```
+
+The script builds both `libnoir_core.so` libraries and uses the locked UniFFI 0.29.5 to generate
+`uniffi.noir_core` for JNA (`net.java.dev.jna:jna:5.13.0@aar`). It applies the Kotlin `closeChannel()` and
+`NoirException.message` fixes, checks both ELF files and the host UniFFI baseline, and writes a versioned ZIP
+under `dist-android/`. The ZIP includes the Kotlin binding, manifest, SHA-256 checksums, and validation results.
+Pass a Markdown file as the first argument to include additional validation results in the ZIP.
+
+An `-incompatible.zip` and exit status 1 indicate that the existing Android binding's UniFFI baseline failed.
+Use a compatible build and run Android integration checks before copying both ABI folders into
+`app/src/main/jniLibs/`. Keep the existing Kotlin binding and use the supplied binding for comparison.
 
 ## Test
 

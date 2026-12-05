@@ -1,4 +1,4 @@
-//! Rust core of the NoirWallet mobile signer, exposed to Swift through uniffi.
+//! Rust core of the NoirWallet mobile signer, exposed to Swift and Kotlin through UniFFI.
 //!
 //! This library does not implement the protocol; it is a thin wrapper over the three crates the extension uses:
 //! - `frost-vault-core`: envelope, DKG rounds (round 2 sealed with Noise), signing session state, share backup,
@@ -18,9 +18,11 @@ mod envelope;
 mod error;
 mod keyset;
 mod noise_channel;
+mod password;
 mod pczt_check;
 mod pczt_review;
 mod qr_ur;
+mod recovery_handshake;
 mod share;
 mod signer;
 mod zeroizing_alloc;
@@ -34,9 +36,11 @@ pub use error::NoirError;
 pub(crate) use error::bad_input_msg;
 pub use keyset::*;
 pub use noise_channel::*;
+pub use password::*;
 pub use pczt_check::*;
 pub use pczt_review::*;
 pub use qr_ur::*;
+pub use recovery_handshake::*;
 pub use share::*;
 pub use signer::*;
 

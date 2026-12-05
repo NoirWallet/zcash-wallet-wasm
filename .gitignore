@@ -18,6 +18,7 @@ CLAUDE.md
 /crates/noir-ios-sdk/target
 # The signer's build script writes its own artifacts here.
 /crates/noir-mobile/dist
+/crates/noir-mobile/dist-android
 /crates/noir-ios-sdk/dist
 /crates/noir-ios-sdk/dist-harness
 /crates/noir-mobile-merged-test/

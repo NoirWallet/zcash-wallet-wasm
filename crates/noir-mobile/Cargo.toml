@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2021"
 
 [lib]
-crate-type = ["lib", "staticlib"]
+crate-type = ["lib", "staticlib", "cdylib"]
 
 [dependencies]
 rand_core = { version = "0.6", features = ["getrandom"] }
@@ -18,6 +18,12 @@ zeroize = "1"
 snow = { version = "0.9", default-features = false, features = ["default-resolver"] }
 argon2 = { version = "0.5", default-features = false, features = ["alloc"] }
 chacha20poly1305 = { version = "0.10", default-features = false, features = ["alloc"] }
+aes-gcm = "0.10"
+ed25519-dalek = "2"
+hkdf = "0.12"
+sha2 = "0.10"
+pbkdf2 = "0.12.2"
+x25519-dalek = { version = "2", features = ["static_secrets"] }
 # Kept in step with the contract-side crates in this repository. Both ends of a cross-device ceremony must be
 # pinned to the same commit, otherwise DKG round 2 fails with "unsupported DKG broadcast format".
 frost-vault-core = { path = "../frost-vault-core" }
@@ -28,6 +34,9 @@ ur = "0.4"
 minicbor = "0.19"
 # Only to name FROST's SigningShare / VerifyingShare types; version kept in step with frost-vault-core.
 reddsa = { version = "0.5.2", features = ["frost"] }
+
+[target.'cfg(target_arch = "aarch64")'.dependencies]
+sha2 = { version = "0.10", features = ["asm"] }
 
 [features]
 # Only for generating bindings; never part of the shipped library.
@@ -48,6 +57,7 @@ codegen-units = 1
 strip = true
 
 [dev-dependencies]
+hex = "0.4"
 zcash_primitives = { version = "0.31", default-features = false, features = ["std"] }
 vault-fixtures = { path = "../vault-fixtures" }
 rand = { version = "0.10", features = ["sys_rng"] }
