@@ -3025,8 +3025,6 @@ dependencies = [
 [[package]]
 name = "shardtree"
 version = "0.8.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "211c5ae6ff1fda9efe2cd8b90737744b3b3989f98740319284946bf110b862ed"
 dependencies = [
  "bitflags",
  "either",
@@ -3482,9 +3480,12 @@ name = "tonic-web-wasm-client-compat"
 version = "0.8.0"
 dependencies = [
  "http-body",
+ "tokio",
  "tokio_with_wasm",
  "tonic",
  "tonic-web-wasm-client",
+ "tracing",
+ "web-time",
 ]
 
 [[package]]
@@ -4013,6 +4014,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "web-time"
+version = "1.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5a6580f308b1fad9207618087a65c04e7a10bc77e02c8e84e9b00dd4b12fa0bb"
+dependencies = [
+ "js-sys",
+ "wasm-bindgen",
+]
+
+[[package]]
 name = "webpki-roots"
 version = "1.0.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4214,6 +4225,7 @@ dependencies = [
  "getrandom 0.2.16",
  "getrandom 0.4.3",
  "hex",
+ "incrementalmerkletree 0.9.0",
  "js-sys",
  "nonempty",
  "orchard",
@@ -4244,6 +4256,7 @@ dependencies = [
  "wasm-bindgen-futures",
  "wasm-bindgen-rayon",
  "web-sys",
+ "web-time",
  "zcash_address",
  "zcash_client_backend",
  "zcash_client_memory",
@@ -4310,6 +4323,7 @@ dependencies = [
  "tonic-prost",
  "tonic-prost-build",
  "tracing",
+ "web-time",
  "which",
  "zcash_address",
  "zcash_encoding",
@@ -4352,6 +4366,7 @@ dependencies = [
  "tokio",
  "tracing",
  "wasm_sync",
+ "web-time",
  "which",
  "zcash_address",
  "zcash_client_backend",
