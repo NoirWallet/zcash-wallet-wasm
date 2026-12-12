@@ -106,26 +106,31 @@ pub(super) struct Nu8Consensus {
     pub(super) operator_count: usize,
 }
 
-impl Nu8Consensus {
-    pub(super) fn quorum(&self) -> usize {
-        (self.operator_count / 2 + 1).max(2)
+pub(super) fn operator_quorum(network: Network, operator_count: usize) -> usize {
+    let majority = operator_count / 2 + 1;
+    match network {
+        Network::MainNetwork => majority.max(2),
+        Network::TestNetwork => majority,
     }
+}
 
+impl Nu8Consensus {
     #[cfg(feature = "bonsai")]
-    pub(super) fn confirms_inactive_at(&self, tip: BlockHeight) -> bool {
+    pub(super) fn confirms_inactive_at(&self, network: Network, tip: BlockHeight) -> bool {
+        let quorum = operator_quorum(network, self.operator_count);
         self.reports.iter().any(|report| {
             let inactive = match report {
                 Nu8Report::Unscheduled => true,
                 Nu8Report::Scheduled(height) => *height > tip,
                 Nu8Report::ActiveBy(_) => false,
             };
-            inactive && self.reports.iter().filter(|other| *other == report).count() >= self.quorum()
+            inactive && self.reports.iter().filter(|other| *other == report).count() >= quorum
         })
     }
 
     pub(super) fn parameters(&self, network: Network, target: BlockHeight) -> Result<SendParameters, Error> {
         let mut params = SendParameters::new(network, None);
-        let quorum = self.quorum();
+        let quorum = operator_quorum(network, self.operator_count);
         let mut active_by = Vec::new();
         let mut scheduled = Vec::new();
         let mut unscheduled = 0;
@@ -184,6 +189,24 @@ mod tests {
         ]
         .map(str::to_owned);
         assert_eq!(group_lightwalletd_endpoints(&urls), vec![vec![0, 1], vec![3], vec![2]]);
+    }
+
+    #[test]
+    fn nu8_single_active_report_requires_a_single_operator_testnet() {
+        for (network, operator_count, expected) in [
+            (Network::MainNetwork, 1, None),
+            (Network::TestNetwork, 2, None),
+            (Network::TestNetwork, 1, Some(BranchId::Nu8)),
+        ] {
+            let height = network.activation_height(NetworkUpgrade::Nu7).unwrap() + 100;
+            let consensus = Nu8Consensus {
+                reports: vec![Nu8Report::ActiveBy(height)],
+                operator_count,
+            };
+            let target = height + 1;
+            let params = consensus.parameters(network, target).ok();
+            assert_eq!(params.map(|params| BranchId::for_height(&params, target)), expected);
+        }
     }
 
     #[test]

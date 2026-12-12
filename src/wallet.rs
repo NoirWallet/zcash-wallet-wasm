@@ -1659,11 +1659,7 @@ where
             return BonsaiStatus::Unknown;
         };
         let groups = self.nu8_rpc_clients();
-        let quorum = Nu8Consensus {
-            reports: vec![],
-            operator_count: groups.len(),
-        }
-        .quorum();
+        let quorum = nu8::operator_quorum(self.network, groups.len());
         if groups.len() < quorum {
             return BonsaiStatus::Unknown;
         }
@@ -1677,7 +1673,7 @@ where
         };
         let Nu8Report::ActiveBy(primary_tip) = report else {
             return match self.nu8_consensus().await {
-                Ok(consensus) if consensus.confirms_inactive_at(tip) => BonsaiStatus::Inactive,
+                Ok(consensus) if consensus.confirms_inactive_at(self.network, tip) => BonsaiStatus::Inactive,
                 _ => BonsaiStatus::Unknown,
             };
         };
