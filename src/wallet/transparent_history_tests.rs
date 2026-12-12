@@ -183,6 +183,8 @@ fn fixture() -> (Wallet<MemoryWalletDb<Network>, HistoryRpc>, Transaction, servi
         sync_lock: Default::default(),
         client: super::CompactTxStreamerClient::new(HistoryRpc::default()),
         lightwalletd_fallback: None,
+        #[cfg(feature = "bonsai")]
+        bonsai_checkpoint: Default::default(),
         lightwalletd_timeouts: None,
         transparent_history_concurrency: crate::wallet::DEFAULT_TRANSPARENT_HISTORY_CONCURRENCY,
         transparent_history_mode: Default::default(),
@@ -1602,19 +1604,34 @@ async fn check_bonsai_status(network: Network, chain_name: &str) {
         let anchor = ChainState::empty(activation - 2, BlockHash([1; 32]));
         zcash_client_backend::data_api::chain::scan_cached_blocks(&network, &cache, &mut *db, activation - 1, &anchor, 2).unwrap();
     }
-    for (pq, matches, expected) in [
-        (false, true, BonsaiStatus::PqUnavailable),
-        (true, false, BonsaiStatus::Unknown),
-        (true, true, BonsaiStatus::Ready(activation)),
+    let queue_unverified_tip = || {
+        let ahead = info(activation + 1, BranchId::Nu8, true);
+        primary.reply("/GetLightdInfo", vec![ahead.clone()]);
+        primary.reply("/GetBlock", vec![after.clone()]);
+        primary.reply("/GetLightdInfo", vec![ahead.clone()]);
+        if use_backup {
+            backup.reply("/GetLightdInfo", vec![ahead]);
+        }
+    };
+    queue_unverified_tip();
+    assert_eq!(wallet.bonsai_status().await, BonsaiStatus::Unknown);
+
+    for (lead, pq, matches, expected) in [
+        (0, false, true, BonsaiStatus::PqUnavailable),
+        (0, true, false, BonsaiStatus::Unknown),
+        (0, true, true, BonsaiStatus::Ready(activation)),
+        (1, true, true, BonsaiStatus::Ready(activation)),
+        (1, true, false, BonsaiStatus::Unknown),
+        (1, false, true, BonsaiStatus::PqUnavailable),
     ] {
-        let primary_info = info(activation, BranchId::Nu8, pq);
+        let primary_info = info(activation + lead, BranchId::Nu8, pq);
         primary.reply("/GetLightdInfo", vec![primary_info.clone()]);
         primary.reply("/GetBlock", vec![after.clone()]);
         primary.reply("/GetLightdInfo", vec![primary_info]);
         let checkpoint = if matches { after.clone() } else { empty_range_block(activation, 99, 2) };
         if use_backup {
             primary.reply("/GetBlock", vec![after.clone()]);
-            backup.reply("/GetLightdInfo", vec![active.clone()]);
+            backup.reply("/GetLightdInfo", vec![info(activation + lead, BranchId::Nu8, true)]);
             backup.reply("/GetBlock", vec![checkpoint]);
         } else {
             primary.reply("/GetBlock", vec![checkpoint]);
@@ -1624,6 +1641,13 @@ async fn check_bonsai_status(network: Network, chain_name: &str) {
             primary.reply::<service::RawTransaction>("/GetTaddressTransactions", vec![]);
         }
         assert_eq!(wallet.bonsai_status().await, expected);
+    }
+    primary.reply("/GetLightdInfo", vec![info(activation + 2, BranchId::Nu8, true)]);
+    assert_eq!(wallet.bonsai_status().await, BonsaiStatus::Unknown);
+    if !use_backup {
+        wallet.set_lightwalletd_options(vec![], Duration::from_secs(1), Duration::from_secs(1), vec![vec![0]]);
+        queue_unverified_tip();
+        assert_eq!(wallet.bonsai_status().await, BonsaiStatus::Unknown);
     }
     assert!(primary.0.lock().unwrap().is_empty());
     assert!(backup.0.lock().unwrap().is_empty());
@@ -1692,6 +1716,8 @@ async fn rescan_range_needs_an_account_and_a_chain_tip() {
         sync_lock: Default::default(),
         client: super::CompactTxStreamerClient::new(HistoryRpc::default()),
         lightwalletd_fallback: None,
+        #[cfg(feature = "bonsai")]
+        bonsai_checkpoint: Default::default(),
         lightwalletd_timeouts: None,
         transparent_history_concurrency: crate::wallet::DEFAULT_TRANSPARENT_HISTORY_CONCURRENCY,
         transparent_history_mode: Default::default(),
@@ -1731,6 +1757,8 @@ async fn rescan_range_needs_an_account_and_a_chain_tip() {
         sync_lock: Default::default(),
         client: super::CompactTxStreamerClient::new(HistoryRpc::default()),
         lightwalletd_fallback: None,
+        #[cfg(feature = "bonsai")]
+        bonsai_checkpoint: Default::default(),
         lightwalletd_timeouts: None,
         transparent_history_concurrency: crate::wallet::DEFAULT_TRANSPARENT_HISTORY_CONCURRENCY,
         transparent_history_mode: Default::default(),
@@ -1891,6 +1919,8 @@ async fn an_unfinished_history_refuses_transparent_inputs() {
         sync_lock: Default::default(),
         client: super::CompactTxStreamerClient::new(HistoryRpc::default()),
         lightwalletd_fallback: None,
+        #[cfg(feature = "bonsai")]
+        bonsai_checkpoint: Default::default(),
         lightwalletd_timeouts: None,
         transparent_history_concurrency: crate::wallet::DEFAULT_TRANSPARENT_HISTORY_CONCURRENCY,
         transparent_history_mode: Default::default(),
@@ -2151,6 +2181,8 @@ async fn snapshot_restore_keeps_pending_requests_retryable() {
         sync_lock: Default::default(),
         client: super::CompactTxStreamerClient::new(HistoryRpc::default()),
         lightwalletd_fallback: None,
+        #[cfg(feature = "bonsai")]
+        bonsai_checkpoint: Default::default(),
         lightwalletd_timeouts: None,
         transparent_history_concurrency: crate::wallet::DEFAULT_TRANSPARENT_HISTORY_CONCURRENCY,
         transparent_history_mode: Default::default(),

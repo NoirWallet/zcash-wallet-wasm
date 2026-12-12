@@ -1244,6 +1244,9 @@ struct LightwalletdFallback<T> {
     transparent_history_preferred: std::sync::Mutex<Option<(usize, Instant)>>,
 }
 
+#[cfg(feature = "bonsai")]
+type BonsaiCheckpoint = (BlockHeight, [u8; 32]);
+
 pub struct Wallet<W, T> {
     /// Internal database used to maintain wallet data (e.g. accounts, transactions, cached blocks)
     pub(crate) db: Arc<RwLock<W>>,
@@ -1252,6 +1255,8 @@ pub struct Wallet<W, T> {
     // gRPC client used to connect to a lightwalletd instance for network data
     pub(crate) client: CompactTxStreamerClient<T>,
     lightwalletd_fallback: Option<Arc<LightwalletdFallback<T>>>,
+    #[cfg(feature = "bonsai")]
+    bonsai_checkpoint: Arc<std::sync::Mutex<Option<BonsaiCheckpoint>>>,
     lightwalletd_timeouts: Option<LightwalletdTimeouts>,
     transparent_history_concurrency: usize,
     transparent_history_mode: TransparentHistoryMode,
@@ -1349,6 +1354,8 @@ impl<W, T: Clone> Clone for Wallet<W, T> {
             sync_lock: self.sync_lock.clone(),
             client: self.client.clone(),
             lightwalletd_fallback: self.lightwalletd_fallback.clone(),
+            #[cfg(feature = "bonsai")]
+            bonsai_checkpoint: self.bonsai_checkpoint.clone(),
             lightwalletd_timeouts: self.lightwalletd_timeouts,
             transparent_history_concurrency: self.transparent_history_concurrency,
             transparent_history_mode: self.transparent_history_mode,
@@ -1465,6 +1472,10 @@ where
     }
 
     pub(crate) fn set_lightwalletd_options(&mut self, clients: Vec<T>, request: Duration, stream_idle: Duration, nu8_rpc_groups: Vec<Vec<usize>>) {
+        #[cfg(feature = "bonsai")]
+        {
+            self.bonsai_checkpoint = Default::default();
+        }
         self.lightwalletd_timeouts = Some(LightwalletdTimeouts { request, stream_idle });
         self.lightwalletd_fallback = (!clients.is_empty()).then(|| {
             Arc::new(LightwalletdFallback {
@@ -1678,12 +1689,13 @@ where
             };
         };
         let height = tip.min(primary_tip);
-        if height >= zcash_protocol::consensus::MAX_TX_EXPIRY_HEIGHT {
+        if height >= zcash_protocol::consensus::MAX_TX_EXPIRY_HEIGHT || primary_tip > height + 1 {
             return BonsaiStatus::Unknown;
         }
         let Ok(hash) = self.verified_bonsai_checkpoint(primary.clone(), height).await else {
             return BonsaiStatus::Unknown;
         };
+        let verified_tip = height == tip && self.bonsai_checkpoint.lock().is_ok_and(|checkpoint| *checkpoint == Some((height, hash)));
         let votes = futures_util::future::join_all(groups.into_iter().map(|clients| async move {
             let checks = clients.into_iter().map(|client| {
                 Box::pin(async move {
@@ -1691,10 +1703,14 @@ where
                     let Some(Nu8Report::ActiveBy(active_tip)) = Nu8Report::from_lightd_info(self.network, info) else {
                         return Err(());
                     };
-                    if active_tip > tip {
+                    if active_tip <= height {
+                        return self.verified_bonsai_checkpoint(client, active_tip).await;
+                    }
+                    if !verified_tip || active_tip != height + 1 {
                         return Err(());
                     }
-                    self.verified_bonsai_checkpoint(client, active_tip).await
+                    let confirmed = self.verified_bonsai_checkpoint(client, height).await?;
+                    (confirmed == hash).then_some(hash).ok_or(())
                 })
             });
             futures_util::future::select_ok(checks).await.is_ok()
@@ -1709,6 +1725,9 @@ where
             return BonsaiStatus::Unknown;
         }
         if pq_available {
+            if let Ok(mut checkpoint) = self.bonsai_checkpoint.lock() {
+                *checkpoint = Some((height, hash));
+            }
             BonsaiStatus::Ready(height)
         } else {
             BonsaiStatus::PqUnavailable
@@ -1806,6 +1825,8 @@ where
             sync_lock: Default::default(),
             client: CompactTxStreamerClient::new(client),
             lightwalletd_fallback: None,
+            #[cfg(feature = "bonsai")]
+            bonsai_checkpoint: Default::default(),
             lightwalletd_timeouts: None,
             transparent_history_concurrency: DEFAULT_TRANSPARENT_HISTORY_CONCURRENCY,
             transparent_history_mode: TransparentHistoryMode::default(),
@@ -4418,6 +4439,8 @@ mod tests {
             sync_lock: Default::default(),
             client: super::CompactTxStreamerClient::new(PendingHistory(request_started.clone())),
             lightwalletd_fallback: None,
+            #[cfg(feature = "bonsai")]
+            bonsai_checkpoint: Default::default(),
             lightwalletd_timeouts: None,
             transparent_history_concurrency: crate::wallet::DEFAULT_TRANSPARENT_HISTORY_CONCURRENCY,
             transparent_history_mode: Default::default(),
