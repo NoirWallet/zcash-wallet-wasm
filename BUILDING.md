@@ -4,6 +4,13 @@ The wallet uses the `wasm-parallel,voting` release package built by
 `make build-voting-wasm`. `Dockerfile.wasm` builds the same Rust feature set and
 exports `pkg/` with its SHA-256 manifest. It does not build the browser extension.
 
+`make build-bonsai-wasm` adds the dual-network Bonsai bindings to the parallel
+voting package. The extension uses `WebWallet.bonsai_status()` to discover
+runtime readiness. Configure at least two independent lightwalletd operators
+and a selected endpoint that serves PQ-aware `GetAddressUtxos` and
+`GetTaddressTransactions`. The wallet also uses `GetLightdInfo`, `GetBlock`,
+and `GetTransaction` to confirm activation, chain identity, and payment inputs.
+
 ## Requirements
 
 - Docker with Buildx and enough disk and memory for an optimized Rust/WASM build.

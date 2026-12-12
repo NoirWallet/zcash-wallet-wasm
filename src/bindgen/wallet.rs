@@ -61,7 +61,7 @@ pub type MemoryWallet<T> = Wallet<MemoryWalletDb<Network>, T>;
 pub type AccountId = <MemoryWalletDb<Network> as WalletRead>::AccountId;
 pub type NoteRef = <MemoryWalletDb<Network> as InputSource>::NoteRef;
 
-#[cfg(feature = "bonsai-testnet")]
+#[cfg(feature = "bonsai")]
 fn bonsai_input_error(error: zcash_client_memory::Error) -> Error {
     match error {
         // The availability check uses this variant when a locally stored transaction spent an input.
@@ -70,7 +70,7 @@ fn bonsai_input_error(error: zcash_client_memory::Error) -> Error {
     }
 }
 
-#[cfg(feature = "bonsai-testnet")]
+#[cfg(feature = "bonsai")]
 fn bonsai_requote_if_insufficient(error: Error) -> Error {
     match error {
         Error::InsufficientTransferFunds(_) => Error::BonsaiQuoteChanged,
@@ -235,10 +235,11 @@ export interface TransferEstimate {
     marginalFeeZats: string;
     transactionCount: number;
     stepFeesZats: string[];
+    quoteId: string;
 }
 "#;
 
-#[cfg(feature = "bonsai-testnet")]
+#[cfg(feature = "bonsai")]
 #[wasm_bindgen(typescript_custom_section)]
 const BONSAI_TYPES: &str = r#"
 export interface BonsaiUtxo {
@@ -271,6 +272,8 @@ export interface BonsaiDiscovery {
     blockHash: string;
 }
 
+export type BonsaiStatus = "inactive" | "unknown" | "pq_unavailable" | "ready";
+
 export interface BonsaiTransferQuote {
     amountZats: string;
     feeZats: string;
@@ -289,12 +292,12 @@ pub struct WebWallet {
 }
 
 impl WebWallet {
-    #[cfg(feature = "bonsai-testnet")]
-    async fn bonsai_testnet_client(&self) -> Result<(CompactTxStreamerClient<Client>, u32), Error> {
-        Ok((self.inner.client.clone(), self.inner.bonsai_testnet_height().await?))
+    #[cfg(feature = "bonsai")]
+    async fn bonsai_client(&self) -> Result<(CompactTxStreamerClient<Client>, u32), Error> {
+        Ok((self.inner.client.clone(), u32::from(self.inner.bonsai_status().await.height()?)))
     }
 
-    #[cfg(feature = "bonsai-testnet")]
+    #[cfg(feature = "bonsai")]
     async fn bonsai_account_seed(&self, account_id: u32, phrase: &str, passphrase: &str) -> Result<(secrecy::SecretVec<u8>, zip32::AccountId), Error> {
         use secrecy::ExposeSecret;
         use zcash_client_backend::data_api::Account;
@@ -315,7 +318,7 @@ impl WebWallet {
         Ok((seed, hd_index))
     }
 
-    #[cfg(feature = "bonsai-testnet")]
+    #[cfg(feature = "bonsai")]
     async fn bonsai_fetch_utxos(
         &self,
         client: &mut CompactTxStreamerClient<Client>,
@@ -338,7 +341,7 @@ impl WebWallet {
         read_utxos::validate_replies(receiver, height, response.into_inner().address_utxos)
     }
 
-    #[cfg(feature = "bonsai-testnet")]
+    #[cfg(feature = "bonsai")]
     async fn bonsai_block_hash(&self, client: &mut CompactTxStreamerClient<Client>, height: u32) -> Result<String, Error> {
         use zcash_client_backend::proto::service::BlockId;
 
@@ -358,7 +361,7 @@ impl WebWallet {
         Ok(hex::encode(block.hash))
     }
 
-    #[cfg(feature = "bonsai-testnet")]
+    #[cfg(feature = "bonsai")]
     async fn bonsai_spend_inputs(
         &self,
         client: &mut CompactTxStreamerClient<Client>,
@@ -403,7 +406,7 @@ impl WebWallet {
         Ok(spendable)
     }
 
-    #[cfg(feature = "bonsai-testnet")]
+    #[cfg(feature = "bonsai")]
     async fn bonsai_source_address(&self, account_id: u32, receiver_index: u32) -> Result<String, Error> {
         self.inner
             .db
@@ -415,7 +418,7 @@ impl WebWallet {
             .ok_or_else(|| Error::Generic("Derive or discover the Bonsai receiver before quoting".into()))
     }
 
-    #[cfg(feature = "bonsai-testnet")]
+    #[cfg(feature = "bonsai")]
     async fn bonsai_ironwood_anchor(
         &self,
         destination: &crate::bindgen::bonsai::spend::Destination,
@@ -434,7 +437,7 @@ impl WebWallet {
         Ok(Some(anchor))
     }
 
-    #[cfg(feature = "bonsai-testnet")]
+    #[cfg(feature = "bonsai")]
     async fn bonsai_prepare_transfer(
         &self,
         account_id: u32,
@@ -446,12 +449,12 @@ impl WebWallet {
         use zcash_protocol::value::Zatoshis;
 
         let amount = value_zats.map(Zatoshis::from_u64).transpose()?;
-        let payment_recipient = spend::PaymentRecipient::parse(recipient)?;
-        let (mut client, height) = self.bonsai_testnet_client().await?;
+        let payment_recipient = spend::PaymentRecipient::parse(self.inner.network, recipient)?;
+        let (mut client, height) = self.bonsai_client().await?;
         let block_hash = self.bonsai_block_hash(&mut client, height).await?;
-        let receiver = read_utxos::parse_receiver(source)?;
+        let receiver = read_utxos::parse_receiver(self.inner.network, source)?;
         let mut coins = self.bonsai_spend_inputs(&mut client, &receiver, height).await?;
-        let amounts = spend::select_payment_inputs(&mut coins, height, &payment_recipient, amount)?;
+        let amounts = spend::select_payment_inputs(self.inner.network, &mut coins, height, &payment_recipient, amount)?;
         if self.bonsai_block_hash(&mut client, height).await? != block_hash {
             return Err(Error::BonsaiQuoteChanged);
         }
@@ -467,7 +470,7 @@ impl WebWallet {
         })
     }
 
-    #[cfg(feature = "bonsai-testnet")]
+    #[cfg(feature = "bonsai")]
     async fn bonsai_receiver_history(
         &self,
         client: &mut CompactTxStreamerClient<Client>,
@@ -1254,14 +1257,29 @@ impl WebWallet {
         }
     }
 
-    /// Derive and record a Bonsai receiver for a software account on an activated NU8 test network.
-    #[cfg(feature = "bonsai-testnet")]
+    /// Read the current chain and PQ service readiness without account credentials.
+    #[cfg(feature = "bonsai")]
+    #[wasm_bindgen(unchecked_return_type = "BonsaiStatus")]
+    pub async fn bonsai_status(&self) -> JsValue {
+        use crate::wallet::BonsaiStatus;
+
+        let status = match self.inner.bonsai_status().await {
+            BonsaiStatus::Inactive => "inactive",
+            BonsaiStatus::Unknown => "unknown",
+            BonsaiStatus::PqUnavailable => "pq_unavailable",
+            BonsaiStatus::Ready(_) => "ready",
+        };
+        JsValue::from_str(status)
+    }
+
+    /// Derive and record a Bonsai receiver for a software account on an activated NU8 network.
+    #[cfg(feature = "bonsai")]
     pub async fn bonsai_receive_address(&self, account_id: u32, phrase: &str, passphrase: &str, receiver_index: u32) -> Result<String, Error> {
         use crate::bindgen::bonsai;
 
-        let (_, height) = self.bonsai_testnet_client().await?;
+        let (_, height) = self.bonsai_client().await?;
         let (seed, hd_index) = self.bonsai_account_seed(account_id, phrase, passphrase).await?;
-        let address = bonsai::receive_address(&seed, hd_index, receiver_index, height)?;
+        let address = bonsai::receive_address(self.inner.network, &seed, hd_index, receiver_index, height)?;
         self.inner
             .db
             .write()
@@ -1270,14 +1288,14 @@ impl WebWallet {
         Ok(address)
     }
 
-    /// Read confirmed Bonsai UTXOs for the supplied receiver from the configured test network.
-    #[cfg(feature = "bonsai-testnet")]
+    /// Read confirmed Bonsai UTXOs for the supplied receiver from the configured network.
+    #[cfg(feature = "bonsai")]
     #[wasm_bindgen(unchecked_return_type = "BonsaiUtxo[]")]
     pub async fn bonsai_get_utxos(&self, address: &str) -> Result<JsValue, Error> {
         use crate::bindgen::bonsai::read_utxos;
 
-        let receiver = read_utxos::parse_receiver(address)?;
-        let (mut client, height) = self.bonsai_testnet_client().await?;
+        let receiver = read_utxos::parse_receiver(self.inner.network, address)?;
+        let (mut client, height) = self.bonsai_client().await?;
         let utxos = self.bonsai_fetch_utxos(&mut client, &receiver, height).await?;
         Ok(serde_wasm_bindgen::to_value(&utxos)?)
     }
@@ -1285,7 +1303,7 @@ impl WebWallet {
     /// Recover Bonsai history and unspent outputs as of a single indexed block.
     /// Resume with the previous page's next receiver index, height and block hash.
     /// On `BonsaiDiscoveryReorg`, discard the earlier pages and restart from index zero.
-    #[cfg(feature = "bonsai-testnet")]
+    #[cfg(feature = "bonsai")]
     #[allow(clippy::too_many_arguments)]
     #[wasm_bindgen(unchecked_return_type = "BonsaiDiscovery")]
     pub async fn bonsai_discover_account(
@@ -1304,7 +1322,7 @@ impl WebWallet {
         if !(1..=16).contains(&limit) {
             return Err(Error::Generic("Bonsai discovery limit must be between 1 and 16".into()));
         }
-        let (mut client, tip) = self.bonsai_testnet_client().await?;
+        let (mut client, tip) = self.bonsai_client().await?;
         let (height, block_hash) = match (start_index, checkpoint_height, checkpoint_hash) {
             (0, None, None) => (tip, self.bonsai_block_hash(&mut client, tip).await?),
             (1.., Some(height), Some(hash)) => {
@@ -1324,10 +1342,13 @@ impl WebWallet {
         if start_index > 0 && !stored.contains_key(&(start_index - 1)) {
             return Err(Error::Generic("Resume Bonsai discovery from a previously checked receiver".into()));
         }
-        let min_confirmations = u32::from(self.inner.query_confirmations_policy().untrusted());
+        let min_confirmations = match self.inner.network {
+            Network::MainNetwork => 100, // ZIP 333 recovery settlement depth.
+            Network::TestNetwork => u32::from(self.inner.query_confirmations_policy().untrusted()),
+        };
         let settled_height = (height + 1).saturating_sub(min_confirmations);
         if let Some(previous) = start_index.checked_sub(1).and_then(|index| stored.get(&index)) {
-            let receiver = read_utxos::parse_receiver(previous)?;
+            let receiver = read_utxos::parse_receiver(self.inner.network, previous)?;
             let history = self.bonsai_receiver_history(&mut client, &receiver, birthday, settled_height).await?;
             if !history.was_paid(settled_height) {
                 return Err(Error::BonsaiDiscoveryReorg);
@@ -1339,9 +1360,9 @@ impl WebWallet {
         for index in start_index..start_index.saturating_add(limit) {
             let address = match stored.get(&index) {
                 Some(address) => address.clone(),
-                None => bonsai::receive_address(&seed, hd_index, index, height)?,
+                None => bonsai::receive_address(self.inner.network, &seed, hd_index, index, height)?,
             };
-            let receiver = read_utxos::parse_receiver(&address)?;
+            let receiver = read_utxos::parse_receiver(self.inner.network, &address)?;
             let history = self.bonsai_receiver_history(&mut client, &receiver, birthday, height).await?;
             let (discovered, was_paid) = history.into_receiver(index, address.clone(), settled_height)?;
             provisioned.insert(index, address);
@@ -1366,7 +1387,7 @@ impl WebWallet {
     /// Quote a fixed payment or Max from a receiver already derived or discovered for this account.
     /// `account_id` and `receiver_index` select the source. Pass the destination as `recipient` for both fixed payments and Max.
     /// Omit the amount for Max. Insufficient funds raise `InsufficientTransferFunds`.
-    #[cfg(feature = "bonsai-testnet")]
+    #[cfg(feature = "bonsai")]
     #[wasm_bindgen(unchecked_return_type = "BonsaiTransferQuote")]
     pub async fn bonsai_estimate_transfer(&self, account_id: u32, receiver_index: u32, recipient: &str, value_zats: Option<u64>) -> Result<JsValue, Error> {
         let source = self.bonsai_source_address(account_id, receiver_index).await?;
@@ -1376,7 +1397,7 @@ impl WebWallet {
     }
 
     /// Spend the confirmed funds of one Bonsai receiver using an approved Max quote.
-    #[cfg(feature = "bonsai-testnet")]
+    #[cfg(feature = "bonsai")]
     #[wasm_bindgen(unchecked_return_type = "TransferResult")]
     pub async fn bonsai_send_all(
         &self,
@@ -1393,7 +1414,7 @@ impl WebWallet {
 
     /// Pay from one Bonsai receiver after verifying the approved quote. Omit the amount for Max.
     /// Throws `BonsaiQuoteChanged` before submission when the quote can no longer be honored.
-    #[cfg(feature = "bonsai-testnet")]
+    #[cfg(feature = "bonsai")]
     #[allow(clippy::too_many_arguments)]
     #[wasm_bindgen(unchecked_return_type = "TransferResult")]
     pub async fn bonsai_transfer(
@@ -1423,6 +1444,7 @@ impl WebWallet {
         let expiry_time = prepared.recipient.expiry_time;
         let anchor = self.bonsai_ironwood_anchor(&prepared.recipient.destination, prepared.height).await?;
         let payment = spend::prepare_payment(
+            self.inner.network,
             &seed,
             hd_index,
             receiver_index,
@@ -1549,6 +1571,7 @@ impl WebWallet {
         marginal_fee_zats: u64,
         approved_fee_zats: u64,
         expiry_delta_blocks: Option<u32>,
+        approved_quote_id: Option<String>,
     ) -> Result<JsValue, Error> {
         let account_id = AccountId::from(account_id);
         let funding_source = funding_source.parse::<TransferFundingSource>()?;
@@ -1564,6 +1587,7 @@ impl WebWallet {
                 marginal_fee_zats,
                 approved_fee_zats,
                 expiry_delta_blocks,
+                approved_quote_id,
             )
             .await;
         let result = if funding_source == TransferFundingSource::Shielded {

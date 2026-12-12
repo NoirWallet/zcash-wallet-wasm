@@ -1534,6 +1534,91 @@ async fn restores_and_scans_from_sapling_activation() {
     }
 }
 
+#[cfg(feature = "bonsai")]
+#[tokio::test]
+async fn bonsai_status_follows_mainnet_activation_and_pq_service() {
+    use super::BonsaiStatus;
+    use zcash_client_backend::data_api::chain::BlockCache;
+
+    let network = Network::MainNetwork;
+    let activation = network.activation_height(NetworkUpgrade::Nu7).unwrap() + 100;
+    let primary = HistoryRpc::default();
+    let backup = HistoryRpc::default();
+    let mut wallet = Wallet::new(MemoryWalletDb::new(network, 100), primary.clone(), network).unwrap();
+    let ufvk = UnifiedSpendingKey::from_seed(&network, &[42; 32], zip32::AccountId::ZERO)
+        .unwrap()
+        .to_unified_full_viewing_key();
+    let before = empty_range_block(activation - 1, 2, 1);
+    let after = empty_range_block(activation, 3, 2);
+    primary.reply(
+        "/GetTreeState",
+        vec![service::TreeState {
+            network: "main".into(),
+            ..empty_range_anchor(activation - 2, 1)
+        }],
+    );
+    wallet
+        .import_account_ufvk("activation test", &ufvk, Some((activation - 1).into()), AccountPurpose::ViewOnly, None)
+        .await
+        .unwrap();
+    wallet.db.write().await.update_chain_tip(activation - 1).unwrap();
+    assert_eq!(wallet.bonsai_status().await, BonsaiStatus::Unknown);
+    wallet.set_lightwalletd_options(
+        vec![backup.clone()],
+        Duration::from_secs(1),
+        Duration::from_secs(1),
+        vec![vec![0], vec![1]],
+    );
+
+    let info = |height: BlockHeight, branch, pq| service::LightdInfo {
+        chain_name: "main".into(),
+        block_height: height.into(),
+        consensus_branch_id: format!("{:08x}", u32::from(branch)),
+        upgrade_name: if branch == BranchId::Nu8 { "" } else { "NU8" }.into(),
+        upgrade_height: activation.into(),
+        pq_transparent_support: pq,
+        ..Default::default()
+    };
+    let scheduled = info(activation - 1, BranchId::Nu7, true);
+    primary.reply("/GetLightdInfo", vec![scheduled.clone()]);
+    primary.reply("/GetLightdInfo", vec![scheduled.clone()]);
+    backup.reply("/GetLightdInfo", vec![scheduled]);
+    assert_eq!(wallet.bonsai_status().await, BonsaiStatus::Inactive);
+
+    let active = info(activation, BranchId::Nu8, true);
+    primary.reply("/GetLightdInfo", vec![active.clone()]);
+    assert_eq!(wallet.bonsai_status().await, BonsaiStatus::Unknown);
+
+    {
+        let mut db = wallet.db.write().await;
+        db.update_chain_tip(activation).unwrap();
+        let cache = super::MemBlockCache::new();
+        cache.insert(vec![before, after.clone()]).await.unwrap();
+        let anchor = ChainState::empty(activation - 2, BlockHash([1; 32]));
+        zcash_client_backend::data_api::chain::scan_cached_blocks(&network, &cache, &mut *db, activation - 1, &anchor, 2).unwrap();
+    }
+    for (pq, matches, expected) in [
+        (false, true, BonsaiStatus::PqUnavailable),
+        (true, false, BonsaiStatus::Unknown),
+        (true, true, BonsaiStatus::Ready(activation)),
+    ] {
+        let primary_info = info(activation, BranchId::Nu8, pq);
+        primary.reply("/GetLightdInfo", vec![primary_info.clone()]);
+        primary.reply("/GetBlock", vec![after.clone()]);
+        primary.reply("/GetLightdInfo", vec![primary_info]);
+        primary.reply("/GetBlock", vec![after.clone()]);
+        backup.reply("/GetLightdInfo", vec![active.clone()]);
+        backup.reply("/GetBlock", vec![if matches { after.clone() } else { empty_range_block(activation, 99, 2) }]);
+        if matches && pq {
+            primary.reply("/GetAddressUtxos", vec![service::GetAddressUtxosReplyList::default()]);
+            primary.reply::<service::RawTransaction>("/GetTaddressTransactions", vec![]);
+        }
+        assert_eq!(wallet.bonsai_status().await, expected);
+    }
+    assert!(primary.0.lock().unwrap().is_empty());
+    assert!(backup.0.lock().unwrap().is_empty());
+}
+
 #[tokio::test]
 async fn range_sync_commits_only_complete_ranges_and_skips_covered_blocks() {
     let (mut wallet, _, _) = fixture();

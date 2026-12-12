@@ -54,6 +54,27 @@ pub(super) enum Nu8Report {
     ActiveBy(BlockHeight),
 }
 
+#[cfg(feature = "bonsai")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BonsaiStatus {
+    Inactive,
+    Unknown,
+    PqUnavailable,
+    Ready(BlockHeight),
+}
+
+#[cfg(feature = "bonsai")]
+impl BonsaiStatus {
+    pub(crate) fn height(self) -> Result<BlockHeight, Error> {
+        match self {
+            Self::Ready(height) => Ok(height),
+            Self::Inactive => Err(Error::BonsaiInactive),
+            Self::Unknown => Err(Error::BonsaiActivationUnknown),
+            Self::PqUnavailable => Err(Error::BonsaiPqUnavailable),
+        }
+    }
+}
+
 impl Nu8Report {
     pub(super) fn from_lightd_info(network: Network, info: service::LightdInfo) -> Option<Self> {
         let previous_upgrade = network.activation_height(NetworkUpgrade::Nu7)?;
@@ -86,9 +107,25 @@ pub(super) struct Nu8Consensus {
 }
 
 impl Nu8Consensus {
+    pub(super) fn quorum(&self) -> usize {
+        (self.operator_count / 2 + 1).max(2)
+    }
+
+    #[cfg(feature = "bonsai")]
+    pub(super) fn confirms_inactive_at(&self, tip: BlockHeight) -> bool {
+        self.reports.iter().any(|report| {
+            let inactive = match report {
+                Nu8Report::Unscheduled => true,
+                Nu8Report::Scheduled(height) => *height > tip,
+                Nu8Report::ActiveBy(_) => false,
+            };
+            inactive && self.reports.iter().filter(|other| *other == report).count() >= self.quorum()
+        })
+    }
+
     pub(super) fn parameters(&self, network: Network, target: BlockHeight) -> Result<SendParameters, Error> {
         let mut params = SendParameters::new(network, None);
-        let quorum = (self.operator_count / 2 + 1).max(2);
+        let quorum = self.quorum();
         let mut active_by = Vec::new();
         let mut scheduled = Vec::new();
         let mut unscheduled = 0;

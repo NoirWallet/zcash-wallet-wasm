@@ -1,37 +1,44 @@
 use crate::{Error, Network};
 use bip0039::{English, Mnemonic};
 use secrecy::{SecretVec, Zeroize};
-use zakura_bonsai_protocol::consensus::{BlockHeight as BonsaiHeight, NetworkType, NetworkUpgrade, Parameters, TEST_NETWORK};
+use zakura_bonsai_protocol::consensus::{BlockHeight as BonsaiHeight, MAIN_NETWORK, NetworkType, NetworkUpgrade, Parameters, TEST_NETWORK};
 use zakura_bonsai_transparent::pq::{ParameterSet, single_key};
 use zakura_pq_keys::{PqKeyIndex, PqKeyPolicy, PqPublicKeyRecord, PqSigner, SeedPqSigner};
 use zcash_address::unified::{PqP2shReceiver, PqScheme, Revision};
 use zcash_keys::address::UnifiedAddress;
 
 #[derive(Clone)]
-struct BonsaiTestnet(BonsaiHeight);
+struct BonsaiParameters(Network, BonsaiHeight);
 
-impl Parameters for BonsaiTestnet {
+impl Parameters for BonsaiParameters {
     fn network_type(&self) -> NetworkType {
-        NetworkType::Test
+        match self.0 {
+            Network::MainNetwork => NetworkType::Main,
+            Network::TestNetwork => NetworkType::Test,
+        }
     }
 
     fn activation_height(&self, upgrade: NetworkUpgrade) -> Option<BonsaiHeight> {
         match upgrade {
-            NetworkUpgrade::Nu8 => Some(self.0),
-            _ => TEST_NETWORK.activation_height(upgrade),
+            NetworkUpgrade::Nu8 => Some(self.1),
+            _ => match self.0 {
+                Network::MainNetwork => MAIN_NETWORK.activation_height(upgrade),
+                Network::TestNetwork => TEST_NETWORK.activation_height(upgrade),
+            },
         }
     }
 }
 
-pub(super) fn receive_address(seed: &SecretVec<u8>, account: zip32::AccountId, index: u32, active_height: u32) -> Result<String, Error> {
-    let (_, key) = signer_for_receiver(seed, account, index, active_height)?;
+pub(super) fn receive_address(network: Network, seed: &SecretVec<u8>, account: zip32::AccountId, index: u32, active_height: u32) -> Result<String, Error> {
+    let (_, key) = signer_for_receiver(network, seed, account, index, active_height)?;
     let receiver = receiver_for_key(&key)?;
     UnifiedAddress::from_pq_p2sh_receiver(None, receiver, None, None)
-        .encode_revision(&Network::TestNetwork, Revision::R2)
+        .encode_revision(&network, Revision::R2)
         .map_err(|error| Error::Generic(error.to_string()))
 }
 
 fn signer_for_receiver(
+    network: Network,
     seed: &SecretVec<u8>,
     account: zip32::AccountId,
     index: u32,
@@ -43,7 +50,7 @@ fn signer_for_receiver(
         return Err(Error::InvalidAddress);
     }
     let height = BonsaiHeight::from_u32(active_height);
-    let mut signer = SeedPqSigner::new(seed, &BonsaiTestnet(height), height).map_err(|error| Error::Generic(error.to_string()))?;
+    let mut signer = SeedPqSigner::new(seed, &BonsaiParameters(network, height), height).map_err(|error| Error::Generic(error.to_string()))?;
     let keys = signer
         .keygen_public(
             u32::from(account)
@@ -81,7 +88,7 @@ pub(super) mod read_utxos {
     use zcash_client_backend::proto::service::GetAddressUtxosReply;
     use zcash_primitives::transaction::{Transaction, TxId, coinbase};
     use zcash_protocol::{
-        consensus::{COINBASE_MATURITY_BLOCKS, NetworkType as NoirNetworkType},
+        consensus::{COINBASE_MATURITY_BLOCKS, Parameters as _},
         value::Zatoshis,
     };
 
@@ -90,17 +97,17 @@ pub(super) mod read_utxos {
         pub(crate) receiver: PqP2shReceiver,
     }
 
-    pub(crate) fn parse_receiver(address: &str) -> Result<ReceiverAddress, Error> {
-        let (network, revision, decoded) = Address::decode(address).map_err(|_| Error::InvalidAddress)?;
+    pub(crate) fn parse_receiver(network: Network, address: &str) -> Result<ReceiverAddress, Error> {
+        let (encoded_network, revision, decoded) = Address::decode(address).map_err(|_| Error::InvalidAddress)?;
         let items = decoded.items();
         let [Receiver::PqP2sh(receiver)] = items.as_slice() else {
             return Err(Error::InvalidAddress);
         };
-        if network != NoirNetworkType::Test || revision != Revision::R2 || receiver.scheme() != PqScheme::BONSAI {
+        if encoded_network != network.network_type() || revision != Revision::R2 || receiver.scheme() != PqScheme::BONSAI {
             return Err(Error::InvalidAddress);
         }
         let canonical = UnifiedAddress::from_pq_p2sh_receiver(None, *receiver, None, None)
-            .encode_revision(&Network::TestNetwork, Revision::R2)
+            .encode_revision(&network, Revision::R2)
             .map_err(|_| Error::InvalidAddress)?;
         if !canonical.eq_ignore_ascii_case(address) {
             return Err(Error::InvalidAddress);
@@ -284,7 +291,7 @@ pub(super) mod read_utxos {
         replies
             .into_iter()
             .map(|reply| {
-                let invalid = || Error::Generic("Invalid Bonsai UTXO from the configured test server".into());
+                let invalid = || Error::Generic("Invalid Bonsai UTXO from the configured server".into());
                 let pq = reply.pq.ok_or_else(invalid)?;
                 let txid = TxId::from_bytes(reply.txid.try_into().map_err(|_| invalid())?);
                 let output_index = u32::try_from(reply.index).map_err(|_| invalid())?;
@@ -344,7 +351,7 @@ pub(super) mod spend {
     }
 
     pub(crate) struct PreparedPayment<'seed> {
-        builder: Builder<BonsaiTestnet, ()>,
+        builder: Builder<BonsaiParameters, ()>,
         fee_rule: FeeRule,
         signer: SeedPqSigner<'seed>,
         key: PqPublicKeyRecord,
@@ -388,7 +395,8 @@ pub(super) mod spend {
             payment: &PaymentAmounts,
         ) -> Self {
             let mut hash = Sha256::new();
-            hash.update(b"noir-bonsai-transfer-v1");
+            hash.update(b"noir-bonsai-transfer-v2");
+            hash.update(u32::from(zcash_protocol::consensus::BranchId::Nu8).to_le_bytes());
             hash.update(account_id.to_le_bytes());
             for address in [source, recipient] {
                 hash.update((address.len() as u64).to_le_bytes());
@@ -430,14 +438,14 @@ pub(super) mod spend {
     }
 
     impl PaymentRecipient {
-        pub(crate) fn parse(recipient: &str) -> Result<Self, Error> {
+        pub(crate) fn parse(network: Network, recipient: &str) -> Result<Self, Error> {
             use Destination::{Bonsai, Ironwood, Legacy};
             use zcash_address::unified::{MetadataTypecode, Typecode};
             let parse_transparent = |address: transparent::address::TransparentAddress| match address {
                 transparent::address::TransparentAddress::PublicKeyHash(bytes) => BonsaiTransparentAddress::PublicKeyHash(bytes),
                 transparent::address::TransparentAddress::ScriptHash(bytes) => BonsaiTransparentAddress::ScriptHash(bytes),
             };
-            let (destination, expiry_height, expiry_time) = match Address::decode(&Network::TestNetwork, recipient).ok_or(Error::InvalidAddress)? {
+            let (destination, expiry_height, expiry_time) = match Address::decode(&network, recipient).ok_or(Error::InvalidAddress)? {
                 Address::Unified(address) => {
                     // Pruning fails if the wallet does not recognize required address metadata.
                     let address = address
@@ -500,7 +508,7 @@ pub(super) mod spend {
     }
 
     impl Destination {
-        fn add_output(&self, builder: &mut Builder<BonsaiTestnet, ()>, amount: BonsaiZatoshis) -> Result<(), Error> {
+        fn add_output(&self, builder: &mut Builder<BonsaiParameters, ()>, amount: BonsaiZatoshis) -> Result<(), Error> {
             match self {
                 Self::Ironwood(address) => builder
                     .add_ironwood_output::<core::convert::Infallible>(None, *address, amount, MemoBytes::empty())
@@ -524,8 +532,8 @@ pub(super) mod spend {
         Ok(())
     }
 
-    fn fee_rule(tip: u32) -> FeeRule {
-        let marginal_fee = zcash_primitives::transaction::fees::zip317::marginal_fee(&Network::TestNetwork, (tip + 1).into());
+    fn fee_rule(network: Network, tip: u32) -> FeeRule {
+        let marginal_fee = zcash_primitives::transaction::fees::zip317::marginal_fee(&network, (tip + 1).into());
         FeeRule::non_standard(
             BonsaiZatoshis::from_u64(u64::from(marginal_fee)).expect("marginal fee fits in the monetary range"),
             GRACE_ACTIONS,
@@ -536,6 +544,7 @@ pub(super) mod spend {
     }
 
     pub(crate) fn select_payment_inputs(
+        network: Network,
         coins: &mut Vec<read_utxos::BonsaiUtxo>,
         tip: u32,
         recipient: &PaymentRecipient,
@@ -570,12 +579,12 @@ pub(super) mod spend {
             ),
         };
         let active = BonsaiHeight::from_u32(tip);
-        let fee_rule = fee_rule(tip);
+        let fee_rule = fee_rule(network, tip);
         let fee = |count: usize, with_change: bool| {
             let bytes = input_size.checked_mul(count).ok_or(Error::FailedToCreateTransaction)?;
             let fee = fee_rule
                 .fee_required(
-                    &BonsaiTestnet(active),
+                    &BonsaiParameters(network, active),
                     active + 1,
                     [InputSize::Known(bytes)],
                     output_size.into_iter().chain(with_change.then_some(PqTxOut::SERIALIZED_SIZE)),
@@ -619,6 +628,7 @@ pub(super) mod spend {
 
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn prepare_payment<'seed>(
+        network: Network,
         seed: &'seed SecretVec<u8>,
         account: zip32::AccountId,
         index: u32,
@@ -630,14 +640,14 @@ pub(super) mod spend {
         amounts: PaymentAmounts,
     ) -> Result<PreparedPayment<'seed>, Error> {
         let expiry = recipient.transaction_expiry(tip)?;
-        let (signer, key) = signer_for_receiver(seed, account, index, tip)?;
+        let (signer, key) = signer_for_receiver(network, seed, account, index, tip)?;
         let receiver = receiver_for_key(&key)?;
         if source.receiver != receiver {
             return Err(Error::InvalidAddress);
         }
         let active = BonsaiHeight::from_u32(tip);
         let mut builder = Builder::new(
-            BonsaiTestnet(active),
+            BonsaiParameters(network, active),
             active + 1,
             BuildConfig::Standard {
                 sapling_anchor: None,
@@ -664,7 +674,7 @@ pub(super) mod spend {
         if let Some(change) = change {
             Destination::Bonsai(*receiver.commitment()).add_output(&mut builder, BonsaiZatoshis::from_u64(u64::from(change)).map_err(failed)?)?;
         }
-        let fee_rule = fee_rule(tip);
+        let fee_rule = fee_rule(network, tip);
         if u64::from(builder.get_fee(&fee_rule).map_err(failed)?) != u64::from(fee) {
             return Err(Error::BonsaiQuoteChanged);
         }
@@ -761,13 +771,24 @@ mod tests {
 
     #[test]
     fn bonsai_key_and_signed_v7_payment_round_trip() {
+        for network in [Network::MainNetwork, Network::TestNetwork] {
+            signed_v7_payment_round_trip(network);
+        }
+    }
+
+    fn signed_v7_payment_round_trip(network: Network) {
         let seed = SecretVec::new(vec![0x42; 32]);
         let account = zip32::AccountId::ZERO;
         let height = 4_720_200;
-        let address = receive_address(&seed, account, 0, height).unwrap();
-        assert_eq!(address, receive_address(&seed, account, 0, height + 1).unwrap());
-        assert_ne!(address, receive_address(&seed, account, 1, height).unwrap());
-        let receiver = read_utxos::parse_receiver(&address).unwrap();
+        let address = receive_address(network, &seed, account, 0, height).unwrap();
+        assert_eq!(address, receive_address(network, &seed, account, 0, height + 1).unwrap());
+        assert_ne!(address, receive_address(network, &seed, account, 1, height).unwrap());
+        let other_network = match network {
+            Network::MainNetwork => Network::TestNetwork,
+            Network::TestNetwork => Network::MainNetwork,
+        };
+        assert!(read_utxos::parse_receiver(other_network, &address).is_err());
+        let receiver = read_utxos::parse_receiver(network, &address).unwrap();
         let reply = GetAddressUtxosReply {
             address,
             txid: vec![5; 32],
@@ -788,9 +809,9 @@ mod tests {
             ..reply.clone()
         };
         let mut coins = read_utxos::validate_replies(&receiver, height, vec![dust, reply.clone()]).unwrap();
-        let mut db = zcash_client_memory::MemoryWalletDb::new(Network::TestNetwork, crate::PRUNING_DEPTH);
+        let mut db = zcash_client_memory::MemoryWalletDb::new(network, crate::PRUNING_DEPTH);
         let birthday = AccountBirthday::from_parts(ChainState::empty(BlockHeight::from_u32(height - 100), BlockHash([0; 32])), None);
-        let viewing_key = UnifiedSpendingKey::from_seed(&Network::TestNetwork, seed.expose_secret(), account)
+        let viewing_key = UnifiedSpendingKey::from_seed(&network, seed.expose_secret(), account)
             .unwrap()
             .to_unified_full_viewing_key();
         let derivation = Zip32Derivation::new(zip32::fingerprint::SeedFingerprint::from_seed(seed.expose_secret()).unwrap(), account);
@@ -812,14 +833,14 @@ mod tests {
             .unwrap()
             .legacy()
             .unwrap();
-        let destination = ZcashAddress::try_from_encoded(&legacy.encode(&Network::TestNetwork)).unwrap();
+        let destination = ZcashAddress::try_from_encoded(&legacy.encode(&network)).unwrap();
         let recipient = destination.encode();
-        let destination = spend::PaymentRecipient::parse(&recipient).unwrap();
+        let destination = spend::PaymentRecipient::parse(network, &recipient).unwrap();
         let second = GetAddressUtxosReply { index: 1, ..reply.clone() };
         let combined = Some(Zatoshis::const_from_u64(300_000));
         let mut inputs = read_utxos::validate_replies(&receiver, height, vec![reply, second]).unwrap();
         let quote_for_inputs = |inputs: &mut Vec<_>| {
-            let amounts = spend::select_payment_inputs(inputs, height, &destination, combined).unwrap();
+            let amounts = spend::select_payment_inputs(network, inputs, height, &destination, combined).unwrap();
             assert_eq!(inputs.len(), 2);
             serde_json::to_value(spend::TransferQuote::new(0, &receiver.address, &recipient, combined, inputs, &amounts)).unwrap()
         };
@@ -827,14 +848,14 @@ mod tests {
         inputs.reverse();
         assert_eq!(combined_quote, quote_for_inputs(&mut inputs));
         let mut sweep = coins.clone();
-        spend::select_payment_inputs(&mut sweep, height, &destination, None).unwrap();
+        spend::select_payment_inputs(network, &mut sweep, height, &destination, None).unwrap();
         assert_eq!(sweep.len(), 2);
-        let amounts = spend::select_payment_inputs(&mut coins, height, &destination, Some(Zatoshis::const_from_u64(100_000))).unwrap();
+        let amounts = spend::select_payment_inputs(network, &mut coins, height, &destination, Some(Zatoshis::const_from_u64(100_000))).unwrap();
         assert_eq!(coins.len(), 1);
         assert_eq!(coins[0].output_index, 2);
         let quote = spend::TransferQuote::new(0, &receiver.address, &recipient, Some(Zatoshis::const_from_u64(100_000)), &coins, &amounts);
         let quote = serde_json::to_value(&quote).unwrap();
-        let payment = spend::prepare_payment(&seed, account, 0, &receiver, &coins, height, destination, None, amounts)
+        let payment = spend::prepare_payment(network, &seed, account, 0, &receiver, &coins, height, destination, None, amounts)
             .unwrap()
             .sign()
             .unwrap();
@@ -876,15 +897,15 @@ mod tests {
             }],
         )
         .unwrap();
-        let destination = spend::PaymentRecipient::parse(&recipient).unwrap();
-        let amounts = spend::select_payment_inputs(&mut max_coins, height + 10, &destination, None).unwrap();
+        let destination = spend::PaymentRecipient::parse(network, &recipient).unwrap();
+        let amounts = spend::select_payment_inputs(network, &mut max_coins, height + 10, &destination, None).unwrap();
         let max_quote = spend::TransferQuote::new(0, &receiver.address, &recipient, None, &max_coins, &amounts);
         assert!(matches!(
             max_quote.require_approval(quote["quoteId"].as_str().unwrap()),
             Err(Error::BonsaiQuoteChanged)
         ));
         let max_quote = serde_json::to_value(&max_quote).unwrap();
-        let max = spend::prepare_payment(&seed, account, 0, &receiver, &max_coins, height + 10, destination, None, amounts)
+        let max = spend::prepare_payment(network, &seed, account, 0, &receiver, &max_coins, height + 10, destination, None, amounts)
             .unwrap()
             .sign()
             .unwrap();

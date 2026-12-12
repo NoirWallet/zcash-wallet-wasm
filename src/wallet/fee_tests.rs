@@ -152,9 +152,26 @@ async fn oneclick_requires_the_proposed_total_fee_to_match_the_approved_fee() {
                 1_000,
                 approved_fee,
                 None,
+                Some(estimate.quote_id.clone()),
             )
             .await;
         assert!(matches!(result, Err(Error::TransferFeeChanged)), "{result:?}");
     }
+    let usk = UnifiedSpendingKey::from_seed(&network, &[31; 32], zip32::AccountId::ZERO).unwrap();
+    let result = wallet
+        .oneclick_transfer(
+            account_id,
+            recipient,
+            100_000,
+            usk,
+            TransferFundingSource::Transparent,
+            None,
+            1_000,
+            total_fee,
+            None,
+            Some("stale-quote".into()),
+        )
+        .await;
+    assert!(matches!(result, Err(Error::TransferQuoteChanged)), "{result:?}");
     assert_eq!(calls.load(Ordering::SeqCst), 0);
 }

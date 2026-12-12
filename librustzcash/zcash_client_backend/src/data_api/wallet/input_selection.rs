@@ -1938,6 +1938,17 @@ where
         }
         _ => false,
     };
+    let pays_bonsai = pays_transparent_directly
+        && matches!(&recipient_address, Address::Unified(addr)
+            if addr.pq_p2sh().is_some_and(|receiver| receiver.scheme() == zcash_address::unified::PqScheme::BONSAI));
+    if pays_bonsai && !params.is_nu_active(consensus::NetworkUpgrade::Nu8, target_height.into()) {
+        let Address::Unified(addr) = recipient_address else {
+            unreachable!("a Bonsai receiver is contained in a Unified Address");
+        };
+        return Err(InputSelectorError::Selection(
+            GreedyInputSelectorError::UnsupportedAddress(addr),
+        ));
+    }
     if pays_transparent_directly {
         payment_pools.insert(0, PoolType::Transparent);
     }
@@ -1985,7 +1996,9 @@ where
                 params,
                 BlockHeight::from(target_height),
                 [],
-                if pays_transparent_directly {
+                if pays_bonsai {
+                    vec![pq::OUTPUT_BYTES]
+                } else if pays_transparent_directly {
                     vec![P2PKH_STANDARD_OUTPUT_SIZE]
                 } else {
                     vec![]
@@ -2125,6 +2138,7 @@ where
                 tr1_payment_pools: BTreeMap::from_iter([(0, PoolType::Transparent)]),
             }),
     )
+    .map(|proposal| if pays_bonsai { proposal.with_proposed_version(Some(TxVersion::V7)) } else { proposal })
     .map_err(InputSelectorError::Proposal)
 }
 
@@ -2183,6 +2197,9 @@ where
         .clone()
         .convert_if_network(params.network_type())?;
     let pays_tex = matches!(&recipient_address, Address::Tex(_));
+    let pays_bonsai = matches!(&recipient_address, Address::Unified(addr)
+        if !addr.has_orchard() && !addr.has_sapling()
+            && addr.pq_p2sh().is_some_and(|receiver| receiver.scheme() == zcash_address::unified::PqScheme::BONSAI));
     let (
         payment_pool,
         transparent_output_sizes,
@@ -2255,7 +2272,19 @@ where
             0usize,
             0usize,
         ),
+        Address::Unified(_) if pays_bonsai && params.is_nu_active(consensus::NetworkUpgrade::Nu8, target_height.into()) => (
+            PoolType::TRANSPARENT,
+            vec![pq::OUTPUT_BYTES],
+            0usize,
+            0usize,
+            0usize,
+        ),
         Address::Unified(address) => {
+            if address.has_pq_p2sh() {
+                return Err(InputSelectorError::Selection(
+                    GreedyInputSelectorError::UnsupportedAddress(address),
+                ));
+            }
             if address.has_transparent() {
                 (
                     PoolType::TRANSPARENT,
@@ -2364,6 +2393,7 @@ where
                 tr1_payment_pools: BTreeMap::from_iter([(0, PoolType::TRANSPARENT)]),
             }),
     )
+    .map(|proposal| if pays_bonsai { proposal.with_proposed_version(Some(TxVersion::V7)) } else { proposal })
     .map_err(InputSelectorError::Proposal)
 }
 

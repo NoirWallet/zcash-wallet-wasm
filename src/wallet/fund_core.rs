@@ -113,12 +113,59 @@ pub(super) fn proposal_payment_amount_zats<FeeRuleT, NoteRef>(proposal: &zcash_c
 pub(super) fn transfer_estimate_from_proposal<FeeRuleT, NoteRef>(
     proposal: &zcash_client_backend::proposal::Proposal<FeeRuleT, NoteRef>,
     marginal_fee_zats: u64,
+    quote_id: String,
 ) -> Result<TransferEstimate, Error> {
-    TransferEstimate::from_amount_and_step_fees(
+    let mut estimate = TransferEstimate::from_amount_and_step_fees(
         Zatoshis::from_u64(proposal_payment_amount_zats(proposal)?)?,
         proposal.steps().iter().map(|step| step.balance().fee_required()),
         marginal_fee_zats,
-    )
+    )?;
+    estimate.quote_id = quote_id;
+    Ok(estimate)
+}
+
+pub(super) fn transfer_quote_id<FeeRuleT, NoteRef>(
+    network: Network,
+    branch: BranchId,
+    proposal: &zcash_client_backend::proposal::Proposal<FeeRuleT, NoteRef>,
+) -> String {
+    use sha2::{Digest, Sha256};
+
+    let mut hash = Sha256::new();
+    hash.update(b"noir-transfer-v1");
+    hash.update([u8::from(matches!(network, Network::MainNetwork))]);
+    hash.update(u32::from(branch).to_le_bytes());
+    hash.update([u8::from(proposal.proposed_version() == Some(TxVersion::V7))]);
+    for step in proposal.steps() {
+        let request = step.transaction_request().to_uri();
+        hash.update((request.len() as u64).to_le_bytes());
+        hash.update(request);
+        hash.update(u64::from(step.balance().fee_required()).to_le_bytes());
+        for input in step.transparent_inputs() {
+            hash.update(b"transparent");
+            hash.update(input.outpoint().hash());
+            hash.update(input.outpoint().n().to_le_bytes());
+        }
+        if let Some(inputs) = step.shielded_inputs() {
+            for input in inputs.notes() {
+                hash.update(format!("{:?}", input.note().pool()));
+                hash.update(input.txid().as_ref());
+                hash.update(input.output_index().to_le_bytes());
+            }
+        }
+        for (index, pool) in step.payment_pools() {
+            hash.update((*index as u64).to_le_bytes());
+            hash.update(format!("{pool:?}"));
+        }
+        for change in step.balance().proposed_change() {
+            hash.update(format!("{:?}", change.output_pool()));
+            hash.update(u64::from(change.value()).to_le_bytes());
+        }
+        for prior in step.prior_step_inputs() {
+            hash.update(format!("{prior:?}"));
+        }
+    }
+    hex::encode(hash.finalize())
 }
 
 pub(super) fn create_and_store_transfer<W, FeeRuleT>(
@@ -170,6 +217,7 @@ impl TransferEstimate {
             marginal_fee_zats: marginal_fee_zats.to_string(),
             transaction_count: step_fees_zats.len(),
             step_fees_zats,
+            quote_id: String::new(),
         })
     }
 }
@@ -342,6 +390,22 @@ where
     // ---------------------------------------------------------------- transfer construction and fees
 
     #[allow(clippy::too_many_arguments)]
+    async fn transfer_bonsai_height(&self, recipient: &ZcashAddress) -> Result<Option<BlockHeight>, Error> {
+        let address = recipient
+            .clone()
+            .convert_if_network::<zcash_keys::address::Address>(self.network.network_type())
+            .map_err(|_| Error::InvalidAddress)?;
+        if matches!(address, zcash_keys::address::Address::Unified(address)
+            if address.has_pq_p2sh() && !address.has_orchard() && !address.has_sapling())
+        {
+            #[cfg(feature = "bonsai")]
+            return self.bonsai_status().await.height().map(Some);
+            #[cfg(not(feature = "bonsai"))]
+            return Err(Error::InvalidAddress);
+        }
+        Ok(None)
+    }
+
     pub(super) async fn propose_unified_transfer<FeeRuleT>(
         &self,
         account_id: AccountId,
@@ -352,7 +416,7 @@ where
         funding_source: TransferFundingSource,
         allow_send_max_fallback: bool,
         expiry_delta_blocks: Option<u32>,
-    ) -> Result<zcash_client_backend::proposal::Proposal<FeeRuleT, <W as InputSource>::NoteRef>, Error>
+    ) -> Result<(zcash_client_backend::proposal::Proposal<FeeRuleT, <W as InputSource>::NoteRef>, BranchId), Error>
     where
         FeeRuleT: FeeRule + Clone + zcash_client_backend::fees::zip317::Zip317FeeRule,
         FeeRuleT::Error: Debug + From<zcash_protocol::value::BalanceError>,
@@ -375,25 +439,15 @@ where
         let payment =
             Payment::new(to_address.clone(), Some(Zatoshis::from_u64(value)?), memo.clone(), None, None, vec![]).map_err(|e| Error::Zip321(e.with_index(0)))?;
         let request = TransactionRequest::new(vec![payment])?;
-        #[cfg(feature = "bonsai-testnet")]
-        let bonsai_height = {
-            use zcash_keys::address::Address;
-            match to_address
-                .clone()
-                .convert_if_network::<Address>(self.network.network_type())
-                .map_err(|_| Error::InvalidAddress)?
-            {
-                Address::Unified(address) if address.has_pq_p2sh() && !address.has_orchard() && !address.has_sapling() => {
-                    Some(BlockHeight::from_u32(self.bonsai_testnet_height().await?))
-                }
-                _ => None,
-            }
-        };
-        #[cfg(not(feature = "bonsai-testnet"))]
-        let bonsai_height = None;
-        let params = nu8::SendParameters::new(self.network, bonsai_height);
+        let bonsai_height = self.transfer_bonsai_height(&to_address).await?;
         let proposed_version = bonsai_height.map(|_| TxVersion::V7);
+        let consensus = if bonsai_height.is_none() { Some(self.nu8_consensus().await?) } else { None };
         let mut db = self.db.write().await;
+        let target = db.chain_height()?.map_or(BlockHeight::from_u32(0), |tip| tip + 1);
+        let params = match consensus {
+            Some(consensus) => consensus.parameters(self.network, target)?,
+            None => nu8::SendParameters::new(self.network, bonsai_height),
+        };
 
         let confirmations_policy = self.transfer_confirmations_policy(&*db, expiry_delta_blocks)?;
         let propose = if expiry_delta_blocks.is_some() {
@@ -413,28 +467,38 @@ where
             None,
             proposed_version,
         ) {
-            Ok(proposal) => Ok(proposal),
+            Ok(proposal) => {
+                let branch = BranchId::for_height(&params, proposal.min_target_height().into());
+                Ok((proposal, branch))
+            }
             Err(transfer_error) => {
-                if allow_send_max_fallback && proposed_version.is_none() {
-                    let max_proposal = propose_send_max_transfer::<_, _, _, <W as WalletCommitmentTrees>::Error>(
-                        &mut *db,
-                        &self.network,
-                        account_id,
-                        &[ShieldedPool::Sapling, ShieldedPool::Orchard, ShieldedPool::Ironwood],
-                        &fee_rule,
-                        to_address,
-                        memo,
-                        MaxSpendMode::MaxSpendable,
-                        confirmations_policy,
-                        &Default::default(),
-                        None,
-                    )
-                    .ok();
+                if allow_send_max_fallback || proposed_version == Some(TxVersion::V7) {
+                    let max_proposal = match funding_source {
+                        TransferFundingSource::Transparent => propose_send_max_transparent_transfer::<_, _, _, <W as WalletCommitmentTrees>::Error>(
+                            &mut *db, &params, account_id, &fee_rule, to_address, memo, confirmations_policy,
+                        )
+                        .ok(),
+                        TransferFundingSource::Shielded => propose_send_max_transfer::<_, _, _, <W as WalletCommitmentTrees>::Error>(
+                            &mut *db,
+                            &params,
+                            account_id,
+                            &[ShieldedPool::Sapling, ShieldedPool::Orchard, ShieldedPool::Ironwood],
+                            &fee_rule,
+                            to_address,
+                            memo,
+                            MaxSpendMode::MaxSpendable,
+                            confirmations_policy,
+                            &Default::default(),
+                            None,
+                        )
+                        .ok(),
+                    };
 
                     if let Some(proposal) = max_proposal
                         && proposal_payment_amount_zats(&proposal)? == value
                     {
-                        return Ok(proposal);
+                        let branch = BranchId::for_height(&params, proposal.min_target_height().into());
+                        return Ok((proposal, branch));
                     }
                 }
 
@@ -481,6 +545,7 @@ where
         &self,
         usk: UnifiedSpendingKey,
         proposal: zcash_client_backend::proposal::Proposal<FeeRuleT, <W as InputSource>::NoteRef>,
+        proposed_branch: BranchId,
         expiry_delta_blocks: Option<u32>,
     ) -> Result<TransferResult, Error>
     where
@@ -488,13 +553,13 @@ where
         FeeRuleT::Error: Debug,
     {
         let expiry = transfer_expiry_height(proposal.min_target_height(), expiry_delta_blocks)?;
-        #[cfg(feature = "bonsai-testnet")]
+        #[cfg(feature = "bonsai")]
         let bonsai_height = if proposal.proposed_version() == Some(TxVersion::V7) {
-            Some(BlockHeight::from_u32(self.bonsai_testnet_height().await?))
+            Some(self.bonsai_status().await.height()?)
         } else {
             None
         };
-        #[cfg(not(feature = "bonsai-testnet"))]
+        #[cfg(not(feature = "bonsai"))]
         let bonsai_height: Option<BlockHeight> = None;
         let consensus = if bonsai_height.is_none() { Some(self.nu8_consensus().await?) } else { None };
         let txids = {
@@ -505,12 +570,10 @@ where
             let params = if let Some(consensus) = consensus {
                 consensus.parameters(self.network, current_target)?
             } else {
-                // The proposal already checked activation at its target. A later positive
-                // capability response may report a newer tip.
-                nu8::SendParameters::new(self.network, bonsai_height.map(|height| height.min(target)))
+                nu8::SendParameters::new(self.network, bonsai_height)
             };
-            if params.is_nu_active(NetworkUpgrade::Nu8, current_target) && !params.is_nu_active(NetworkUpgrade::Nu8, target) {
-                return Err(Error::Generic("The transaction proposal predates NU8 activation. Retry the transfer.".into()));
+            if BranchId::for_height(&params, current_target) != proposed_branch || BranchId::for_height(&params, target) != proposed_branch {
+                return Err(Error::TransferQuoteChanged);
             }
             create_and_store_transfer(&mut *db, &params, usk, &proposal, expiry)?
         };
@@ -1141,12 +1204,14 @@ where
         memo: Option<Vec<u8>>,
         marginal_fee_zats: u64,
     ) -> Result<(u64, u64), Error> {
+        let bonsai_height = self.transfer_bonsai_height(&to_address).await?;
+        let params = nu8::SendParameters::new(self.network, bonsai_height);
         let fee_rule = dynamic_zip317_fee_rule(marginal_fee_zats)?;
         let memo = memo.as_deref().map(MemoBytes::from_bytes).transpose()?;
         let mut db = self.db.write().await;
         let proposal = propose_send_max_transfer::<_, _, _, <W as WalletCommitmentTrees>::Error>(
             &mut *db,
-            &self.network,
+            &params,
             account_id,
             &[ShieldedPool::Sapling, ShieldedPool::Orchard, ShieldedPool::Ironwood],
             &fee_rule,
@@ -1176,12 +1241,14 @@ where
         memo: Option<Vec<u8>>,
         marginal_fee_zats: u64,
     ) -> Result<(u64, u64), Error> {
+        let bonsai_height = self.transfer_bonsai_height(&to_address).await?;
+        let params = nu8::SendParameters::new(self.network, bonsai_height);
         let fee_rule = dynamic_zip317_fee_rule(marginal_fee_zats)?;
         let memo = memo.as_deref().map(MemoBytes::from_bytes).transpose()?;
         let mut db = self.db.write().await;
         let proposal = propose_send_max_transparent_transfer::<_, _, _, <W as WalletCommitmentTrees>::Error>(
             &mut *db,
-            &self.network,
+            &params,
             account_id,
             &fee_rule,
             to_address,

@@ -135,6 +135,8 @@ fn map_put_blocks_error<E: Into<Error> + std::fmt::Display>(error: zcash_client_
 
 mod fund_core;
 mod nu8;
+#[cfg(feature = "bonsai")]
+pub(crate) use nu8::BonsaiStatus;
 pub(crate) use nu8::group_lightwalletd_endpoints;
 use nu8::{Nu8Consensus, Nu8Report};
 
@@ -495,6 +497,7 @@ pub(crate) struct TransferEstimate {
     marginal_fee_zats: String,
     transaction_count: usize,
     step_fees_zats: Vec<String>,
+    quote_id: String,
 }
 
 /// Global prover instance, initialized once on first use
@@ -1583,19 +1586,26 @@ where
         self.lightwalletd_info(client).await.map(|_| ())
     }
 
-    #[cfg(feature = "bonsai-testnet")]
-    pub(crate) async fn bonsai_testnet_height(&self) -> Result<u32, Error> {
-        if !matches!(self.network, Network::TestNetwork) {
-            return Err(Error::Generic("Bonsai preview requires an NU8 test network".into()));
-        }
-        let info = self.lightwalletd_info(self.client.clone()).await?;
-        if info.pq_transparent_support
-            && let Some(Nu8Report::ActiveBy(height)) = Nu8Report::from_lightd_info(self.network, info)
-            && height < zcash_protocol::consensus::MAX_TX_EXPIRY_HEIGHT
-        {
-            return Ok(height.into());
-        }
-        Err(Error::Generic("The configured test server does not advertise active Bonsai support".into()))
+    fn nu8_rpc_clients(&self) -> Vec<Vec<CompactTxStreamerClient<T>>> {
+        let Some(fallback) = self.lightwalletd_fallback.as_ref().filter(|fallback| !fallback.nu8_rpc_groups.is_empty()) else {
+            return vec![vec![self.client.clone()]];
+        };
+        fallback
+            .nu8_rpc_groups
+            .iter()
+            .map(|group| {
+                group
+                    .iter()
+                    .map(|&index| {
+                        if index == 0 {
+                            self.client.clone()
+                        } else {
+                            fallback.clients[index - 1].clone()
+                        }
+                    })
+                    .collect()
+            })
+            .collect()
     }
 
     async fn nu8_consensus(&self) -> Result<Nu8Consensus, Error> {
@@ -1604,28 +1614,16 @@ where
         if tip.zip(nu7_height).is_none_or(|(tip, nu7)| tip < nu7) {
             return Ok(Nu8Consensus::default());
         }
-        let report = |client| async move {
-            self.lightwalletd_info(client)
-                .await
-                .ok()
-                .and_then(|info| Nu8Report::from_lightd_info(self.network, info))
-                .ok_or(())
-        };
-        let Some(fallback) = self.lightwalletd_fallback.as_ref().filter(|fallback| !fallback.nu8_rpc_groups.is_empty()) else {
-            return Ok(Nu8Consensus {
-                reports: report(self.client.clone()).await.ok().into_iter().collect(),
-                operator_count: 1,
-            });
-        };
-        let groups = &fallback.nu8_rpc_groups;
+        let groups = self.nu8_rpc_clients();
         let reports = futures_util::future::join_all(groups.iter().map(|group| async {
-            let requests = group.iter().map(|&index| {
-                let client = if index == 0 {
-                    self.client.clone()
-                } else {
-                    fallback.clients[index - 1].clone()
-                };
-                Box::pin(report(client))
+            let requests = group.iter().cloned().map(|client| {
+                Box::pin(async move {
+                    self.lightwalletd_info(client)
+                        .await
+                        .ok()
+                        .and_then(|info| Nu8Report::from_lightd_info(self.network, info))
+                        .ok_or(())
+                })
             });
             futures_util::future::select_ok(requests).await.ok().map(|(report, _)| report)
         }))
@@ -1634,6 +1632,130 @@ where
             reports: reports.into_iter().flatten().collect(),
             operator_count: groups.len(),
         })
+    }
+
+    #[cfg(feature = "bonsai")]
+    async fn verified_bonsai_checkpoint(&self, mut client: CompactTxStreamerClient<T>, height: BlockHeight) -> Result<[u8; 32], ()> {
+        let local = self.db.read().await.block_metadata(height).ok().flatten().ok_or(())?;
+        let hash = local.block_hash().0;
+        let request = service::BlockId {
+            height: u64::from(u32::from(height)),
+            hash: vec![],
+        };
+        let block = tokio_with_wasm::alias::time::timeout(self.chain_data_timeout(), client.get_block(request))
+            .await
+            .map_err(|_| ())?
+            .map_err(|_| ())?
+            .into_inner();
+        if block.hash.as_slice() != hash || block.height != u64::from(u32::from(height)) {
+            return Err(());
+        }
+        Ok(hash)
+    }
+
+    #[cfg(feature = "bonsai")]
+    pub(crate) async fn bonsai_status(&self) -> BonsaiStatus {
+        let Some(tip) = self.db.read().await.chain_height().ok().flatten() else {
+            return BonsaiStatus::Unknown;
+        };
+        let groups = self.nu8_rpc_clients();
+        let quorum = Nu8Consensus {
+            reports: vec![],
+            operator_count: groups.len(),
+        }
+        .quorum();
+        if groups.len() < quorum {
+            return BonsaiStatus::Unknown;
+        }
+        let mut primary = self.client.clone();
+        let Ok(info) = self.lightwalletd_info(primary.clone()).await else {
+            return BonsaiStatus::Unknown;
+        };
+        let pq_support = info.pq_transparent_support;
+        let Some(report) = Nu8Report::from_lightd_info(self.network, info) else {
+            return BonsaiStatus::Unknown;
+        };
+        let Nu8Report::ActiveBy(primary_tip) = report else {
+            return match self.nu8_consensus().await {
+                Ok(consensus) if consensus.confirms_inactive_at(tip) => BonsaiStatus::Inactive,
+                _ => BonsaiStatus::Unknown,
+            };
+        };
+        let height = tip.min(primary_tip);
+        if height >= zcash_protocol::consensus::MAX_TX_EXPIRY_HEIGHT {
+            return BonsaiStatus::Unknown;
+        }
+        let Ok(hash) = self.verified_bonsai_checkpoint(primary.clone(), height).await else {
+            return BonsaiStatus::Unknown;
+        };
+        let votes = futures_util::future::join_all(groups.into_iter().map(|clients| async move {
+            let checks = clients.into_iter().map(|client| {
+                Box::pin(async move {
+                    let info = self.lightwalletd_info(client.clone()).await.map_err(|_| ())?;
+                    let Some(Nu8Report::ActiveBy(active_tip)) = Nu8Report::from_lightd_info(self.network, info) else {
+                        return Err(());
+                    };
+                    if active_tip > tip {
+                        return Err(());
+                    }
+                    self.verified_bonsai_checkpoint(client, active_tip).await
+                })
+            });
+            futures_util::future::select_ok(checks).await.is_ok()
+        }))
+        .await;
+        if votes.into_iter().filter(|vote| *vote).count() < quorum {
+            return BonsaiStatus::Unknown;
+        }
+        let pq_available = pq_support && self.probe_bonsai_queries(&mut primary, height).await.is_ok();
+        let db = self.db.read().await;
+        if db.chain_height().ok().flatten() != Some(tip) || db.block_metadata(height).ok().flatten().map(|b| b.block_hash().0) != Some(hash) {
+            return BonsaiStatus::Unknown;
+        }
+        if pq_available {
+            BonsaiStatus::Ready(height)
+        } else {
+            BonsaiStatus::PqUnavailable
+        }
+    }
+
+    #[cfg(feature = "bonsai")]
+    async fn probe_bonsai_queries(&self, client: &mut CompactTxStreamerClient<T>, height: BlockHeight) -> Result<(), Error> {
+        use zcash_address::unified::{PqP2shReceiver, PqScheme, Revision};
+        use zcash_keys::address::UnifiedAddress;
+
+        // This receiver has no wallet key and discloses no account information.
+        let receiver = PqP2shReceiver::from_parts(PqScheme::BONSAI, [0; 32]);
+        let address = UnifiedAddress::from_pq_p2sh_receiver(None, receiver, None, None)
+            .encode_revision(&self.network, Revision::R2)
+            .map_err(|_| Error::BonsaiPqUnavailable)?;
+        let mut utxo_client = client.clone();
+        let block = service::BlockId {
+            height: u64::from(u32::from(height)),
+            hash: vec![],
+        };
+        tokio_with_wasm::alias::time::timeout(self.chain_data_timeout(), async {
+            let utxos = utxo_client.get_address_utxos(service::GetAddressUtxosArg {
+                addresses: vec![address.clone()],
+                start_height: block.height,
+                max_entries: 1,
+            });
+            let history = client.get_taddress_transactions(service::TransparentAddressBlockFilter {
+                address,
+                range: Some(service::BlockRange {
+                    start: Some(block.clone()),
+                    end: Some(block),
+                    pool_types: vec![],
+                }),
+            });
+            let (utxos, history) = futures_util::try_join!(utxos, history)?;
+            if !utxos.into_inner().address_utxos.is_empty() || history.into_inner().message().await?.is_some() {
+                return Err(Error::BonsaiPqUnavailable);
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|_| Error::BonsaiPqUnavailable)?
     }
 
     async fn transparent_history_network_matches(&self, endpoint: &TransparentHistoryEndpoint, client: CompactTxStreamerClient<T>) -> bool {
@@ -4047,7 +4169,7 @@ where
 
         match self.resolve_transfer_fee(marginal_fee_zats).await? {
             Some(marginal_fee_zats) => {
-                let proposal = self
+                let (proposal, branch) = self
                     .propose_unified_transfer(
                         account_id,
                         to_address,
@@ -4060,10 +4182,10 @@ where
                     )
                     .await?;
                 transfer_expiry_height(proposal.min_target_height(), expiry_delta_blocks)?;
-                transfer_estimate_from_proposal(&proposal, marginal_fee_zats)
+                transfer_estimate_from_proposal(&proposal, marginal_fee_zats, transfer_quote_id(self.network, branch, &proposal))
             }
             None => {
-                let proposal = self
+                let (proposal, branch) = self
                     .propose_unified_transfer(
                         account_id,
                         to_address,
@@ -4077,7 +4199,7 @@ where
                     .await?;
                 transfer_expiry_height(proposal.min_target_height(), expiry_delta_blocks)?;
                 let marginal_fee_zats = prim_zip317::marginal_fee(&self.network, BlockHeight::from(proposal.min_target_height()));
-                transfer_estimate_from_proposal(&proposal, marginal_fee_zats.into())
+                transfer_estimate_from_proposal(&proposal, marginal_fee_zats.into(), transfer_quote_id(self.network, branch, &proposal))
             }
         }
     }
@@ -4094,8 +4216,9 @@ where
         marginal_fee_zats: u64,
         approved_fee_zats: u64,
         expiry_delta_blocks: Option<u32>,
+        approved_quote_id: Option<String>,
     ) -> Result<TransferResult, Error> {
-        let proposal = self
+        let (proposal, branch) = self
             .propose_unified_transfer(
                 account_id,
                 to_address,
@@ -4110,7 +4233,13 @@ where
         if proposal_fee_required_zats(&proposal)? != approved_fee_zats {
             return Err(Error::TransferFeeChanged);
         }
-        self.execute_unified_transfer(usk, proposal, expiry_delta_blocks).await
+        if matches!(self.network, Network::MainNetwork) && proposal.proposed_version() == Some(TxVersion::V7) && approved_quote_id.is_none() {
+            return Err(Error::TransferQuoteChanged);
+        }
+        if approved_quote_id.is_some_and(|id| id != transfer_quote_id(self.network, branch, &proposal)) {
+            return Err(Error::TransferQuoteChanged);
+        }
+        self.execute_unified_transfer(usk, proposal, branch, expiry_delta_blocks).await
     }
 }
 

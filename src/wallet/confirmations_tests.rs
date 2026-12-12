@@ -80,6 +80,56 @@ fn funded_db() -> (MemoryWalletDb<Network>, crate::bindgen::wallet::AccountId) {
     funded_db_at_confirmations(2)
 }
 
+#[cfg(feature = "bonsai")]
+#[test]
+fn nu8_legacy_max_builds_the_reviewed_bonsai_v7_proposal() {
+    use zcash_address::unified::{PqP2shReceiver, PqScheme, Revision};
+    use zcash_keys::address::UnifiedAddress;
+
+    let network = Network::TestNetwork;
+    let activation = network.activation_height(NetworkUpgrade::Nu7).unwrap() + 100;
+    let (mut db, account) = funded_db();
+    let tip = activation;
+    db.update_chain_tip(tip).unwrap();
+    db.with_sapling_tree_mut(|tree| tree.checkpoint(tip)).unwrap();
+    db.with_orchard_tree_mut(|tree| tree.checkpoint(tip)).unwrap();
+    db.with_ironwood_tree_mut(|tree| tree.checkpoint(tip)).unwrap();
+
+    let address = UnifiedAddress::from_pq_p2sh_receiver(
+        None,
+        PqP2shReceiver::from_parts(PqScheme::BONSAI, [42; 32]),
+        None,
+        None,
+    )
+    .encode_revision(&network, Revision::R2)
+    .unwrap();
+    let recipient = ZcashAddress::try_from_encoded(&address).unwrap();
+    let fee = dynamic_zip317_fee_rule(1_000).unwrap();
+    let max = |db: &mut MemoryWalletDb<Network>, params: &nu8::SendParameters| {
+        propose_send_max_transparent_transfer::<_, _, _, <MemoryWalletDb<Network> as WalletCommitmentTrees>::Error>(
+            db,
+            params,
+            account,
+            &fee,
+            recipient.clone(),
+            None,
+            ConfirmationsPolicy::default(),
+        )
+    };
+    assert!(max(&mut db, &nu8::SendParameters::new(network, None)).is_err());
+    let params = nu8::SendParameters::new(network, Some(activation));
+    let proposal = max(&mut db, &params).unwrap();
+    assert_eq!(proposal.proposed_version(), Some(TxVersion::V7));
+    let amount = proposal_payment_amount_zats(&proposal).unwrap();
+    let fee = proposal_fee_required_zats(&proposal).unwrap();
+    assert_eq!(amount + fee, 200_000);
+    let usk = UnifiedSpendingKey::from_seed(&network, &[31; 32], zip32::AccountId::ZERO).unwrap();
+    let txid = create_and_store_transfer(&mut db, &params, usk, &proposal, None).unwrap().head;
+    let transaction = db.get_transaction(txid).unwrap().unwrap();
+    assert_eq!(transaction.version(), TxVersion::V7);
+    assert_eq!(u64::from(transaction.transparent_bundle().unwrap().pq_outputs()[0].value()), amount);
+}
+
 #[tokio::test]
 async fn nu8_pczt_uses_the_branch_for_its_target_height() {
     use super::transparent_history_tests::HistoryRpc;
