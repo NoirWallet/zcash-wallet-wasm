@@ -1548,7 +1548,10 @@ async fn check_bonsai_status(network: Network, chain_name: &str) {
     use super::BonsaiStatus;
     use zcash_client_backend::data_api::chain::BlockCache;
 
-    let activation = network.activation_height(NetworkUpgrade::Nu7).unwrap() + 100;
+    let activation = match network {
+        Network::TestNetwork => BlockHeight::from_u32(4_726_000),
+        Network::MainNetwork => network.activation_height(NetworkUpgrade::Nu7).unwrap() + 100,
+    };
     let primary = HistoryRpc::default();
     let backup = HistoryRpc::default();
     let mut wallet = Wallet::new(MemoryWalletDb::new(network, 100), primary.clone(), network).unwrap();
@@ -1584,17 +1587,18 @@ async fn check_bonsai_status(network: Network, chain_name: &str) {
         pq_transparent_support: pq,
         ..Default::default()
     };
-    let scheduled = info(activation - 1, BranchId::Nu7, true);
-    primary.reply("/GetLightdInfo", vec![scheduled.clone()]);
-    primary.reply("/GetLightdInfo", vec![scheduled.clone()]);
     if use_backup {
+        let scheduled = info(activation - 1, BranchId::Nu7, true);
+        primary.reply("/GetLightdInfo", vec![scheduled.clone()]);
+        primary.reply("/GetLightdInfo", vec![scheduled.clone()]);
         backup.reply("/GetLightdInfo", vec![scheduled]);
     }
     assert_eq!(wallet.bonsai_status().await, BonsaiStatus::Inactive);
 
-    let active = info(activation, BranchId::Nu8, true);
-    primary.reply("/GetLightdInfo", vec![active.clone()]);
-    assert_eq!(wallet.bonsai_status().await, BonsaiStatus::Unknown);
+    if use_backup {
+        primary.reply("/GetLightdInfo", vec![info(activation, BranchId::Nu8, true)]);
+        assert_eq!(wallet.bonsai_status().await, BonsaiStatus::Unknown);
+    }
 
     {
         let mut db = wallet.db.write().await;
@@ -1604,32 +1608,40 @@ async fn check_bonsai_status(network: Network, chain_name: &str) {
         let anchor = ChainState::empty(activation - 2, BlockHash([1; 32]));
         zcash_client_backend::data_api::chain::scan_cached_blocks(&network, &cache, &mut *db, activation - 1, &anchor, 2).unwrap();
     }
+    if !use_backup {
+        let mut wrong_network = info(activation, BranchId::Nu8, true);
+        wrong_network.chain_name = "main".into();
+        primary.reply("/GetLightdInfo", vec![wrong_network]);
+        assert_eq!(wallet.bonsai_status().await, BonsaiStatus::Unknown);
+        primary.reply("/GetLightdInfo", vec![info(activation - 1, BranchId::Nu7, true)]);
+        assert_eq!(wallet.bonsai_status().await, BonsaiStatus::Unknown);
+    }
     let queue_unverified_tip = || {
         let ahead = info(activation + 1, BranchId::Nu8, true);
         primary.reply("/GetLightdInfo", vec![ahead.clone()]);
         primary.reply("/GetBlock", vec![after.clone()]);
         primary.reply("/GetLightdInfo", vec![ahead.clone()]);
-        if use_backup {
-            backup.reply("/GetLightdInfo", vec![ahead]);
-        }
+        backup.reply("/GetLightdInfo", vec![ahead]);
     };
-    queue_unverified_tip();
-    assert_eq!(wallet.bonsai_status().await, BonsaiStatus::Unknown);
+    if use_backup {
+        queue_unverified_tip();
+        assert_eq!(wallet.bonsai_status().await, BonsaiStatus::Unknown);
+    }
 
     for (lead, pq, matches, expected) in [
+        (if use_backup { 0 } else { 5 }, true, true, BonsaiStatus::Ready(activation)),
         (0, false, true, BonsaiStatus::PqUnavailable),
         (0, true, false, BonsaiStatus::Unknown),
-        (0, true, true, BonsaiStatus::Ready(activation)),
         (1, true, true, BonsaiStatus::Ready(activation)),
         (1, true, false, BonsaiStatus::Unknown),
         (1, false, true, BonsaiStatus::PqUnavailable),
     ] {
         let primary_info = info(activation + lead, BranchId::Nu8, pq);
         primary.reply("/GetLightdInfo", vec![primary_info.clone()]);
-        primary.reply("/GetBlock", vec![after.clone()]);
-        primary.reply("/GetLightdInfo", vec![primary_info]);
         let checkpoint = if matches { after.clone() } else { empty_range_block(activation, 99, 2) };
         if use_backup {
+            primary.reply("/GetBlock", vec![after.clone()]);
+            primary.reply("/GetLightdInfo", vec![primary_info]);
             primary.reply("/GetBlock", vec![after.clone()]);
             backup.reply("/GetLightdInfo", vec![info(activation + lead, BranchId::Nu8, true)]);
             backup.reply("/GetBlock", vec![checkpoint]);
@@ -1642,10 +1654,10 @@ async fn check_bonsai_status(network: Network, chain_name: &str) {
         }
         assert_eq!(wallet.bonsai_status().await, expected);
     }
-    primary.reply("/GetLightdInfo", vec![info(activation + 2, BranchId::Nu8, true)]);
-    assert_eq!(wallet.bonsai_status().await, BonsaiStatus::Unknown);
-    if !use_backup {
-        wallet.set_lightwalletd_options(vec![], Duration::from_secs(1), Duration::from_secs(1), vec![vec![0]]);
+    if use_backup {
+        primary.reply("/GetLightdInfo", vec![info(activation + 2, BranchId::Nu8, true)]);
+        assert_eq!(wallet.bonsai_status().await, BonsaiStatus::Unknown);
+        wallet.set_lightwalletd_options(vec![backup.clone()], Duration::from_secs(1), Duration::from_secs(1), vec![vec![0], vec![1]]);
         queue_unverified_tip();
         assert_eq!(wallet.bonsai_status().await, BonsaiStatus::Unknown);
     }

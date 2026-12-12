@@ -137,8 +137,8 @@ mod fund_core;
 mod nu8;
 #[cfg(feature = "bonsai")]
 pub(crate) use nu8::BonsaiStatus;
-pub(crate) use nu8::group_lightwalletd_endpoints;
 use nu8::{Nu8Consensus, Nu8Report};
+pub(crate) use nu8::{group_lightwalletd_endpoints, nu8_activation_height};
 
 use fund_core::*;
 
@@ -1620,6 +1620,9 @@ where
     }
 
     async fn nu8_consensus(&self) -> Result<Nu8Consensus, Error> {
+        if nu8_activation_height(self.network).is_some() {
+            return Ok(Nu8Consensus::default());
+        }
         let nu7_height = self.network.activation_height(NetworkUpgrade::Nu7);
         let tip = self.db.read().await.chain_height()?;
         if tip.zip(nu7_height).is_none_or(|(tip, nu7)| tip < nu7) {
@@ -1669,9 +1672,12 @@ where
         let Some(tip) = self.db.read().await.chain_height().ok().flatten() else {
             return BonsaiStatus::Unknown;
         };
-        let groups = self.nu8_rpc_clients();
-        let quorum = nu8::operator_quorum(self.network, groups.len());
-        if groups.len() < quorum {
+        let activation = nu8_activation_height(self.network);
+        if activation.is_some_and(|height| tip < height) {
+            return BonsaiStatus::Inactive;
+        }
+        let groups = activation.is_none().then(|| self.nu8_rpc_clients());
+        if groups.as_ref().is_some_and(|groups| groups.len() < nu8::operator_quorum(groups.len())) {
             return BonsaiStatus::Unknown;
         }
         let mut primary = self.client.clone();
@@ -1683,18 +1689,50 @@ where
             return BonsaiStatus::Unknown;
         };
         let Nu8Report::ActiveBy(primary_tip) = report else {
+            if activation.is_some() {
+                return BonsaiStatus::Unknown;
+            }
             return match self.nu8_consensus().await {
-                Ok(consensus) if consensus.confirms_inactive_at(self.network, tip) => BonsaiStatus::Inactive,
+                Ok(consensus) if consensus.confirms_inactive_at(tip) => BonsaiStatus::Inactive,
                 _ => BonsaiStatus::Unknown,
             };
         };
         let height = tip.min(primary_tip);
-        if height >= zcash_protocol::consensus::MAX_TX_EXPIRY_HEIGHT || primary_tip > height + 1 {
+        if height >= zcash_protocol::consensus::MAX_TX_EXPIRY_HEIGHT
+            || match activation {
+                Some(activation) => height < activation,
+                None => primary_tip > height + 1,
+            }
+        {
             return BonsaiStatus::Unknown;
         }
         let Ok(hash) = self.verified_bonsai_checkpoint(primary.clone(), height).await else {
             return BonsaiStatus::Unknown;
         };
+        if let Some(groups) = groups
+            && !self.confirm_bonsai_quorum(groups, (height, hash), tip).await
+        {
+            return BonsaiStatus::Unknown;
+        }
+        let pq_available = pq_support && self.probe_bonsai_queries(&mut primary, height).await.is_ok();
+        let db = self.db.read().await;
+        if db.chain_height().ok().flatten() != Some(tip) || db.block_metadata(height).ok().flatten().map(|b| b.block_hash().0) != Some(hash) {
+            return BonsaiStatus::Unknown;
+        }
+        if !pq_available {
+            return BonsaiStatus::PqUnavailable;
+        }
+        if activation.is_none()
+            && let Ok(mut checkpoint) = self.bonsai_checkpoint.lock()
+        {
+            *checkpoint = Some((height, hash));
+        }
+        BonsaiStatus::Ready(height)
+    }
+
+    #[cfg(feature = "bonsai")]
+    async fn confirm_bonsai_quorum(&self, groups: Vec<Vec<CompactTxStreamerClient<T>>>, (height, hash): BonsaiCheckpoint, tip: BlockHeight) -> bool {
+        let quorum = nu8::operator_quorum(groups.len());
         let verified_tip = height == tip && self.bonsai_checkpoint.lock().is_ok_and(|checkpoint| *checkpoint == Some((height, hash)));
         let votes = futures_util::future::join_all(groups.into_iter().map(|clients| async move {
             let checks = clients.into_iter().map(|client| {
@@ -1716,22 +1754,7 @@ where
             futures_util::future::select_ok(checks).await.is_ok()
         }))
         .await;
-        if votes.into_iter().filter(|vote| *vote).count() < quorum {
-            return BonsaiStatus::Unknown;
-        }
-        let pq_available = pq_support && self.probe_bonsai_queries(&mut primary, height).await.is_ok();
-        let db = self.db.read().await;
-        if db.chain_height().ok().flatten() != Some(tip) || db.block_metadata(height).ok().flatten().map(|b| b.block_hash().0) != Some(hash) {
-            return BonsaiStatus::Unknown;
-        }
-        if pq_available {
-            if let Ok(mut checkpoint) = self.bonsai_checkpoint.lock() {
-                *checkpoint = Some((height, hash));
-            }
-            BonsaiStatus::Ready(height)
-        } else {
-            BonsaiStatus::PqUnavailable
-        }
+        votes.into_iter().filter(|vote| *vote).count() >= quorum
     }
 
     #[cfg(feature = "bonsai")]
