@@ -1,6 +1,7 @@
 mod block_source;
 mod error;
 mod input_source;
+mod memo;
 mod output_locks;
 pub mod proto;
 mod types;
@@ -16,6 +17,8 @@ pub use block_source::*;
 pub use error::Error;
 pub(crate) use types::*;
 pub use types::{ChainStateRevision, MemoryWalletDb, SpendabilityDiagnostics};
+#[cfg(feature = "transparent-inputs")]
+pub use wallet_read::TransparentHistoryRequestKind;
 
 /// The maximum number of blocks the wallet is allowed to rewind. This is
 /// consistent with the bound in zcashd, and allows block data deeper than

@@ -1,6 +1,6 @@
-use std::{collections::BTreeMap, fmt, time::Duration};
+use std::{collections::BTreeMap, fmt, sync::Arc, time::Duration};
 
-use futures_util::{TryStreamExt, future::join_all};
+use futures_util::{StreamExt as _, future::join_all, stream};
 use prost::Message;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -20,12 +20,35 @@ use zcash_primitives::block::BlockHash;
 
 use crate::Network;
 
+#[path = "compact_block_history.rs"]
+mod history;
+pub(crate) use history::{FrontierUpdate, HistoricalPrefetch, HistoricalRoots, HistoricalSource};
+
+#[derive(Default)]
+pub(crate) struct HistoricalSession {
+    pub(crate) source: Option<HistoricalSource>,
+    pub(crate) prefetch: Option<HistoricalPrefetch>,
+    pub(crate) disabled: bool,
+    pub(crate) refresh_after_history: bool,
+}
+
+impl fmt::Debug for HistoricalSession {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HistoricalSession")
+            .field("loaded", &self.source.is_some())
+            .field("disabled", &self.disabled)
+            .finish_non_exhaustive()
+    }
+}
+
 const FORMAT_VERSION: u32 = 1;
+const INDEX_FORMAT_VERSION: u32 = 2;
+const MULTI_SIZE_FORMAT_VERSION: u32 = 3;
 const PROFILE: &str = "shielded-default";
 const DEFAULT_TIMEOUT_MS: u32 = 30_000;
 const DEFAULT_MAX_CHUNK_BYTES: usize = 128 * 1024 * 1024;
-const DEFAULT_MAX_CONCURRENT_CHUNK_REQUESTS: usize = 4;
-const MAX_CONCURRENT_CHUNK_REQUESTS: usize = 8;
+const DEFAULT_MAX_CONCURRENT_CHUNK_REQUESTS: usize = 25;
+const MAX_CONCURRENT_CHUNK_REQUESTS: usize = 25;
 const MAX_MANIFEST_BYTES: usize = 1024 * 1024;
 const MAX_INDEX_BYTES: usize = 4 * 1024 * 1024;
 
@@ -35,6 +58,7 @@ pub struct CompactBlockCdnConfig {
     request_timeout: Duration,
     max_chunk_bytes: usize,
     max_concurrent_chunk_requests: usize,
+    pub(crate) history: Option<std::sync::Arc<tokio::sync::Mutex<HistoricalSession>>>,
 }
 
 impl CompactBlockCdnConfig {
@@ -67,11 +91,21 @@ impl CompactBlockCdnConfig {
             ));
         }
 
+        let history = base_url
+            .split_once("://")
+            .and_then(|(_, authority_and_path)| authority_and_path.split_once('/'))
+            .and_then(|(_, path)| {
+                path.strip_prefix("compact-blocks/v2").or_else(|| path.strip_prefix("compact-blocks/v3"))
+            })
+            .filter(|rest| rest.is_empty() || rest.starts_with('/'))
+            .map(|_| Default::default());
+
         Ok(Self {
             base_url,
             request_timeout: Duration::from_millis(u64::from(request_timeout_ms)),
             max_chunk_bytes,
             max_concurrent_chunk_requests,
+            history,
         })
     }
 }
@@ -98,20 +132,85 @@ pub struct CompactBlockChunk {
     pub blocks: Vec<CompactBlock>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 struct Manifest {
     format_version: u32,
     network: String,
     genesis_hash: String,
     profile: String,
     pool_types: Vec<i32>,
+    #[serde(default)]
     chunk_size: u64,
+    #[serde(default)]
+    chunk_sets: Vec<ChunkSet>,
     first_height: u64,
     published_through: u64,
+    #[serde(default)]
+    indexes: Vec<IndexRef>,
+    subtree_roots: Option<[Option<ObjectRef>; 3]>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+struct ChunkSet {
+    chunk_size: u64,
     indexes: Vec<IndexRef>,
 }
 
-#[derive(Debug, Deserialize)]
+impl Manifest {
+    fn plan(&self, start: u64, end: u64) -> Result<Vec<SourceSegment>, CdnError> {
+        if self.format_version < MULTI_SIZE_FORMAT_VERSION {
+            return plan_source_segments(start, end, self.first_height, self.published_through + 1, self.chunk_size);
+        }
+
+        let mut segments = Vec::new();
+        let mut cursor = start;
+        while cursor < end {
+            let mut next_start = end;
+            let mut selected = None;
+            for set in &self.chunk_sets {
+                let index = set.indexes.partition_point(|index| index.end_height_exclusive <= cursor);
+                let Some(page) = set.indexes.get(index) else { continue };
+                if cursor < page.start_height {
+                    next_start = next_start.min(page.start_height);
+                } else if selected.is_none_or(|(size, _): (u64, u64)| size < set.chunk_size) {
+                    let chunk_start = cursor - (cursor - page.start_height) % set.chunk_size;
+                    selected = Some((set.chunk_size, chunk_start));
+                }
+            }
+            let segment = match selected {
+                Some((size, chunk_start)) => SourceSegment::Cdn {
+                    start: cursor,
+                    end_exclusive: end.min(chunk_start + size),
+                    chunk_start,
+                    chunk_end_exclusive: chunk_start + size,
+                },
+                None => SourceSegment::Lightwalletd { start: cursor, end_exclusive: next_start },
+            };
+            cursor = match segment {
+                SourceSegment::Cdn { end_exclusive, .. } | SourceSegment::Lightwalletd { end_exclusive, .. } => end_exclusive,
+            };
+            segments.push(segment);
+        }
+        Ok(segments)
+    }
+
+    fn index_for_chunk(&self, start: u64, end: u64) -> Option<&IndexRef> {
+        let indexes = if self.format_version == MULTI_SIZE_FORMAT_VERSION {
+            &self.chunk_sets.iter().find(|set| set.chunk_size == end - start)?.indexes
+        } else {
+            &self.indexes
+        };
+        indexes.iter().find(|index| index.start_height <= start && index.end_height_exclusive >= end)
+    }
+}
+
+#[derive(Clone, Debug, Deserialize)]
+struct ObjectRef {
+    path: String,
+    sha256: String,
+}
+
+#[derive(Clone, Debug, Deserialize)]
 struct IndexRef {
     start_height: u64,
     end_height_exclusive: u64,
@@ -138,6 +237,7 @@ struct ChunkRef {
     uncompressed_size: usize,
     first_block_hash: String,
     last_block_hash: String,
+    tree_state: Option<ObjectRef>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -155,10 +255,11 @@ enum SourceSegment {
 }
 
 #[derive(Debug)]
-enum CdnError {
+pub(crate) enum CdnError {
     Http(String),
     Invalid(String),
     Unsupported(String),
+    Lightwalletd(tonic::Status),
 }
 
 impl fmt::Display for CdnError {
@@ -167,21 +268,39 @@ impl fmt::Display for CdnError {
             Self::Http(message) => write!(f, "HTTP error: {message}"),
             Self::Invalid(message) => write!(f, "invalid CDN data: {message}"),
             Self::Unsupported(message) => write!(f, "unsupported CDN data: {message}"),
+            Self::Lightwalletd(status) => write!(f, "Lightwalletd error: {status}"),
         }
     }
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct BlockDownloadOptions {
+    pub(crate) idle_timeout: Duration,
+    pub(crate) failover: bool,
+}
+
+impl Default for BlockDownloadOptions {
+    fn default() -> Self {
+        Self {
+            idle_timeout: DEFAULT_BLOCK_STREAM_IDLE_TIMEOUT,
+            failover: false,
+        }
+    }
+}
+
+#[derive(Clone)]
 pub struct CdnFallbackBlockSource {
     network: &'static str,
     config: Option<CompactBlockCdnConfig>,
-    manifest: Option<Manifest>,
-    indexes: BTreeMap<String, ChunkIndex>,
+    manifest: Option<Arc<Manifest>>,
+    indexes: BTreeMap<String, Arc<ChunkIndex>>,
     disabled: bool,
     failures: u8,
+    lightwalletd: BlockDownloadOptions,
 }
 
 impl CdnFallbackBlockSource {
-    pub fn new(network: Network, config: Option<CompactBlockCdnConfig>) -> Self {
+    pub fn new(network: Network, config: Option<CompactBlockCdnConfig>, lightwalletd: BlockDownloadOptions) -> Self {
         let network = match network {
             Network::MainNetwork => "main",
             Network::TestNetwork => "test",
@@ -193,6 +312,7 @@ impl CdnFallbackBlockSource {
             indexes: BTreeMap::new(),
             disabled: false,
             failures: 0,
+            lightwalletd,
         }
     }
 
@@ -203,14 +323,14 @@ impl CdnFallbackBlockSource {
         expected_prev_hash: Option<BlockHash>,
     ) -> Result<Vec<CompactBlock>, tonic::Status>
     where
-        ChT: GrpcService<TonicBody>,
+        ChT: GrpcService<TonicBody> + Clone,
         ChT::Error: Into<StdError>,
         ChT::ResponseBody: Body<Data = Bytes> + Send + 'static,
         <ChT::ResponseBody as Body>::Error: Into<StdError> + Send,
     {
         let (start, end_exclusive) = range_bounds(&range)?;
         if self.config.is_none() || self.disabled || !range.pool_types.is_empty() || start >= end_exclusive {
-            return fetch_lightwalletd(client, range).await;
+            return fetch_lightwalletd(client, range, expected_prev_hash, self.lightwalletd).await;
         }
 
         if self.manifest.is_none()
@@ -218,7 +338,7 @@ impl CdnFallbackBlockSource {
         {
             tracing::warn!("Compact block CDN disabled for this sync: {error}");
             self.disabled = true;
-            return fetch_lightwalletd(client, range).await;
+            return fetch_lightwalletd(client, range, expected_prev_hash, self.lightwalletd).await;
         }
 
         let result = self.fetch_mixed(client, start, end_exclusive).await.and_then(|blocks| {
@@ -228,29 +348,24 @@ impl CdnFallbackBlockSource {
 
         match result {
             Ok(blocks) => Ok(blocks),
+            Err(CdnError::Lightwalletd(status)) if self.lightwalletd.failover => Err(status),
             Err(error) => {
                 tracing::warn!("Compact block CDN batch rejected; retrying from lightwalletd: {error}");
                 self.record_failure();
-                let blocks = fetch_lightwalletd(client, range).await?;
-                validate_sequence(&blocks, start, end_exclusive, expected_prev_hash).map_err(|error| tonic::Status::data_loss(error.to_string()))?;
-                Ok(blocks)
+                fetch_lightwalletd(client, range, expected_prev_hash, self.lightwalletd).await
             }
         }
     }
 
     async fn fetch_mixed<ChT>(&mut self, client: &mut CompactTxStreamerClient<ChT>, start: u64, end_exclusive: u64) -> Result<Vec<CompactBlock>, CdnError>
     where
-        ChT: GrpcService<TonicBody>,
+        ChT: GrpcService<TonicBody> + Clone,
         ChT::Error: Into<StdError>,
         ChT::ResponseBody: Body<Data = Bytes> + Send + 'static,
         <ChT::ResponseBody as Body>::Error: Into<StdError> + Send,
     {
-        let (first_height, published_end, chunk_size) = {
-            let manifest = self.manifest.as_ref().ok_or_else(|| CdnError::Invalid("manifest was not loaded".to_owned()))?;
-            (manifest.first_height, manifest.published_through.saturating_add(1), manifest.chunk_size)
-        };
-
-        let segments = plan_source_segments(start, end_exclusive, first_height, published_end, chunk_size)?;
+        let manifest = self.manifest.as_ref().ok_or_else(|| CdnError::Invalid("manifest was not loaded".to_owned()))?;
+        let segments = manifest.plan(start, end_exclusive)?;
         let capacity = usize::try_from(end_exclusive - start).map_err(|_| CdnError::Invalid("requested range is too large".to_owned()))?;
         let mut blocks = Vec::with_capacity(capacity);
         let mut segment_index = 0;
@@ -258,18 +373,18 @@ impl CdnFallbackBlockSource {
             match segments[segment_index] {
                 SourceSegment::Lightwalletd { start, end_exclusive } => {
                     blocks.extend(
-                        fetch_lightwalletd_bounds(client, start, end_exclusive)
+                        fetch_lightwalletd_bounds(client, start, end_exclusive, self.lightwalletd)
                             .await
-                            .map_err(|error| CdnError::Http(error.to_string()))?,
+                            .map_err(CdnError::Lightwalletd)?,
                     );
                     segment_index += 1;
                 }
                 SourceSegment::Cdn { .. } if self.disabled => {
                     let (start, end_exclusive, consumed) = contiguous_cdn_range(&segments[segment_index..]);
                     blocks.extend(
-                        fetch_lightwalletd_bounds(client, start, end_exclusive)
+                        fetch_lightwalletd_bounds(client, start, end_exclusive, self.lightwalletd)
                             .await
-                            .map_err(|error| CdnError::Http(error.to_string()))?,
+                            .map_err(CdnError::Lightwalletd)?,
                     );
                     segment_index += consumed;
                 }
@@ -328,9 +443,9 @@ impl CdnFallbackBlockSource {
                                 );
                                 self.record_failure();
                                 blocks.extend(
-                                    fetch_lightwalletd_bounds(client, start, end_exclusive)
+                                    fetch_lightwalletd_bounds(client, start, end_exclusive, self.lightwalletd)
                                         .await
-                                        .map_err(|grpc_error| CdnError::Http(grpc_error.to_string()))?,
+                                        .map_err(CdnError::Lightwalletd)?,
                                 );
                             }
                         }
@@ -349,7 +464,7 @@ impl CdnFallbackBlockSource {
         let bytes = fetch_bytes(&url, config.request_timeout, MAX_MANIFEST_BYTES).await?;
         let manifest: Manifest = serde_json::from_slice(&bytes).map_err(|error| CdnError::Invalid(format!("manifest JSON: {error}")))?;
         validate_manifest(&manifest, self.network)?;
-        self.manifest = Some(manifest);
+        self.manifest = Some(Arc::new(manifest));
         Ok(())
     }
 
@@ -359,20 +474,14 @@ impl CdnFallbackBlockSource {
     }
 
     async fn prepare_chunk(&mut self, chunk_start: u64, chunk_end: u64) -> Result<ChunkRef, CdnError> {
-        let index_path = self
-            .manifest
-            .as_ref()
+        let index_ref = self.manifest.as_ref()
             .ok_or_else(|| CdnError::Invalid("manifest was not loaded".to_owned()))?
-            .indexes
-            .iter()
-            .find(|index| index.start_height <= chunk_start && index.end_height_exclusive >= chunk_end)
-            .ok_or_else(|| CdnError::Invalid(format!("no index covers chunk [{chunk_start}, {chunk_end})")))?
-            .path
-            .clone();
-
+            .index_for_chunk(chunk_start, chunk_end)
+            .ok_or_else(|| CdnError::Invalid(format!("no index covers chunk [{chunk_start}, {chunk_end})")))?;
+        let index_path = index_ref.path.clone();
         if !self.indexes.contains_key(&index_path) {
-            let index = self.load_index(&index_path).await?;
-            self.indexes.insert(index_path.clone(), index);
+            let index = self.load_index(index_ref, chunk_end - chunk_start).await?;
+            self.indexes.insert(index_path.clone(), Arc::new(index));
         }
 
         self.indexes
@@ -387,18 +496,14 @@ impl CdnFallbackBlockSource {
             .ok_or_else(|| CdnError::Invalid(format!("index has no chunk [{chunk_start}, {chunk_end})")))
     }
 
-    async fn load_index(&self, path: &str) -> Result<ChunkIndex, CdnError> {
+    async fn load_index(&self, index_ref: &IndexRef, chunk_size: u64) -> Result<ChunkIndex, CdnError> {
         let config = self.config.as_ref().expect("checked by caller");
-        let index_ref = self
-            .manifest
-            .as_ref()
-            .and_then(|manifest| manifest.indexes.iter().find(|index| index.path == path))
-            .ok_or_else(|| CdnError::Invalid(format!("unknown index path {path}")))?;
-        let url = join_object_url(&config.base_url, self.network, path)?;
+        let manifest = self.manifest.as_ref().ok_or_else(|| CdnError::Invalid("manifest was not loaded".to_owned()))?;
+        let url = join_object_url(&config.base_url, self.network, &index_ref.path)?;
         let bytes = fetch_bytes(&url, config.request_timeout, MAX_INDEX_BYTES).await?;
         verify_sha256(&bytes, &index_ref.sha256, "index")?;
         let index: ChunkIndex = serde_json::from_slice(&bytes).map_err(|error| CdnError::Invalid(format!("index JSON: {error}")))?;
-        validate_index(&index, index_ref, self.network)?;
+        validate_index(&index, index_ref, manifest, chunk_size)?;
         Ok(index)
     }
 
@@ -500,7 +605,7 @@ async fn fetch_prepared_chunk(
 #[async_trait::async_trait(?Send)]
 impl<ChT> CompactBlockSource<ChT> for CdnFallbackBlockSource
 where
-    ChT: GrpcService<TonicBody>,
+    ChT: GrpcService<TonicBody> + Clone,
     ChT::Error: Into<StdError>,
     ChT::ResponseBody: Body<Data = Bytes> + Send + 'static,
     <ChT::ResponseBody as Body>::Error: Into<StdError> + Send,
@@ -534,19 +639,176 @@ fn range_bounds(range: &service::BlockRange) -> Result<(u64, u64), tonic::Status
     Ok((start.height, end_exclusive))
 }
 
-async fn fetch_lightwalletd<ChT>(client: &mut CompactTxStreamerClient<ChT>, range: service::BlockRange) -> Result<Vec<CompactBlock>, tonic::Status>
+/// The longest silence tolerated while a block range is streaming.
+///
+/// A range is bounded by the gap between messages rather than by its total duration: a slow link
+/// that keeps delivering must be allowed to finish, since an abandoned range is downloaded again
+/// by the next sync. A server that stops sending is a different matter, and is cut here.
+pub(crate) const DEFAULT_BLOCK_STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// The largest span asked for in a single block range call.
+///
+/// Every call also carries a total budget (the transport's own deadline), and the scanner may ask
+/// for a batch far larger than a slow link can deliver within it. Splitting the download keeps
+/// each call well inside that budget, so the time a batch takes is bounded by the link rather than
+/// by the batch size, and a slow transfer makes progress instead of being restarted.
+const MAX_BLOCKS_PER_BLOCK_RANGE_REQUEST: usize = 500;
+const MAX_CONCURRENT_BLOCK_RANGE_REQUESTS: usize = 4;
+const PREFERRED_STREAM_MIN_BLOCKS: u64 = 2_500;
+const PREFERRED_STREAM_MAX_BLOCKS: u64 = 5_000;
+const PREFERRED_STREAM_FIRST_BLOCK_BUDGET: Duration = Duration::from_secs(8);
+
+/// Attempts per chunk before the whole download is given up.
+///
+/// A retry keeps the chunks that already arrived and asks only for the one that failed, so a
+/// transient failure does not throw away the rest of the batch.
+const BLOCK_RANGE_CHUNK_ATTEMPTS: usize = 2;
+
+/// Builds the request for one chunk of `range`, preserving everything the caller asked for.
+fn chunk_range(range: &service::BlockRange, start: u64, end_exclusive: u64) -> service::BlockRange {
+    service::BlockRange {
+        start: Some(service::BlockId {
+            height: start,
+            hash: range.start.as_ref().map(|id| id.hash.clone()).unwrap_or_default(),
+        }),
+        end: Some(service::BlockId {
+            height: end_exclusive - 1,
+            hash: range.end.as_ref().map(|id| id.hash.clone()).unwrap_or_default(),
+        }),
+        pool_types: range.pool_types.clone(),
+    }
+}
+
+async fn fetch_lightwalletd<ChT>(
+    client: &CompactTxStreamerClient<ChT>,
+    range: service::BlockRange,
+    expected_prev_hash: Option<BlockHash>,
+    options: BlockDownloadOptions,
+) -> Result<Vec<CompactBlock>, tonic::Status>
+where
+    ChT: GrpcService<TonicBody> + Clone,
+    ChT::Error: Into<StdError>,
+    ChT::ResponseBody: Body<Data = Bytes> + Send + 'static,
+    <ChT::ResponseBody as Body>::Error: Into<StdError> + Send,
+{
+    let (start, end_exclusive) = range_bounds(&range)?;
+    let span = end_exclusive - start;
+    let validate = |blocks: Vec<CompactBlock>| {
+        validate_sequence(&blocks, start, end_exclusive, expected_prev_hash)
+            .map_err(|error| tonic::Status::unavailable(format!("Invalid Lightwalletd block range: {error}")))?;
+        Ok(blocks)
+    };
+    if (PREFERRED_STREAM_MIN_BLOCKS..=PREFERRED_STREAM_MAX_BLOCKS).contains(&span) {
+        let mut preferred_client = client.clone();
+        let start_stream = async {
+            let mut stream = preferred_client.get_block_range(range.clone()).await?.into_inner();
+            let first = stream.message().await?;
+            Ok::<_, tonic::Status>((stream, first))
+        };
+        let first_block = if options.failover {
+            Some(start_stream.await)
+        } else {
+            tokio_with_wasm::alias::time::timeout(PREFERRED_STREAM_FIRST_BLOCK_BUDGET, start_stream)
+                .await
+                .ok()
+        };
+        let result = match first_block {
+            Some(Ok((stream, Some(first)))) => collect_block_stream(stream, vec![first], options.idle_timeout).await,
+            Some(Ok((_, None))) => Ok(Vec::new()),
+            Some(Err(error)) => Err(error),
+            None => Err(tonic::Status::deadline_exceeded("Lightwalletd block stream did not start")),
+        };
+        match result.and_then(&validate) {
+            Ok(blocks) => return Ok(blocks),
+            Err(error) if options.failover || matches!(error.code(), tonic::Code::Unauthenticated | tonic::Code::PermissionDenied) => return Err(error),
+            Err(_) => {}
+        }
+    }
+    let chunks = stream::iter((start..end_exclusive).step_by(MAX_BLOCKS_PER_BLOCK_RANGE_REQUEST))
+        .map(|chunk_start| {
+            let chunk_end = chunk_start.saturating_add(MAX_BLOCKS_PER_BLOCK_RANGE_REQUEST as u64).min(end_exclusive);
+            let chunk = chunk_range(&range, chunk_start, chunk_end);
+            fetch_lightwalletd_chunk_with_retry(client.clone(), chunk, chunk_start, chunk_end, options)
+        })
+        .buffered(MAX_CONCURRENT_BLOCK_RANGE_REQUESTS);
+    futures_util::pin_mut!(chunks);
+
+    let mut collected = Vec::new();
+    while let Some(chunk) = chunks.next().await {
+        collected.extend(chunk?);
+    }
+    validate(collected)
+}
+
+async fn fetch_lightwalletd_chunk_with_retry<ChT>(
+    mut client: CompactTxStreamerClient<ChT>,
+    chunk: service::BlockRange,
+    chunk_start: u64,
+    chunk_end: u64,
+    options: BlockDownloadOptions,
+) -> Result<Vec<CompactBlock>, tonic::Status>
 where
     ChT: GrpcService<TonicBody>,
     ChT::Error: Into<StdError>,
     ChT::ResponseBody: Body<Data = Bytes> + Send + 'static,
     <ChT::ResponseBody as Body>::Error: Into<StdError> + Send,
 {
-    client.get_block_range(range).await?.into_inner().try_collect().await
+    let mut remaining_attempts = BLOCK_RANGE_CHUNK_ATTEMPTS;
+    loop {
+        match fetch_lightwalletd_chunk(&mut client, chunk.clone(), options.idle_timeout).await {
+            Ok(blocks) => return Ok(blocks),
+            Err(error) => {
+                remaining_attempts -= 1;
+                if options.failover || remaining_attempts == 0 {
+                    return Err(error);
+                }
+                tracing::warn!("Retrying block range {chunk_start}..{chunk_end} after: {error}");
+            }
+        }
+    }
 }
 
-async fn fetch_lightwalletd_bounds<ChT>(client: &mut CompactTxStreamerClient<ChT>, start: u64, end_exclusive: u64) -> Result<Vec<CompactBlock>, tonic::Status>
+pub(crate) async fn fetch_lightwalletd_chunk<ChT>(
+    client: &mut CompactTxStreamerClient<ChT>,
+    range: service::BlockRange,
+    idle_timeout: Duration,
+) -> Result<Vec<CompactBlock>, tonic::Status>
 where
     ChT: GrpcService<TonicBody>,
+    ChT::Error: Into<StdError>,
+    ChT::ResponseBody: Body<Data = Bytes> + Send + 'static,
+    <ChT::ResponseBody as Body>::Error: Into<StdError> + Send,
+{
+    let blocks = client.get_block_range(range).await?.into_inner();
+    collect_block_stream(blocks, Vec::new(), idle_timeout).await
+}
+
+async fn collect_block_stream(
+    mut blocks: tonic::Streaming<CompactBlock>,
+    mut collected: Vec<CompactBlock>,
+    idle_timeout: Duration,
+) -> Result<Vec<CompactBlock>, tonic::Status> {
+    loop {
+        match tokio_with_wasm::alias::time::timeout(idle_timeout, blocks.message()).await {
+            Ok(Ok(Some(block))) => collected.push(block),
+            Ok(Ok(None)) => break,
+            Ok(Err(error)) => return Err(error),
+            Err(_) => {
+                return Err(tonic::Status::deadline_exceeded("block range stream went silent"));
+            }
+        }
+    }
+    Ok(collected)
+}
+
+async fn fetch_lightwalletd_bounds<ChT>(
+    client: &CompactTxStreamerClient<ChT>,
+    start: u64,
+    end_exclusive: u64,
+    options: BlockDownloadOptions,
+) -> Result<Vec<CompactBlock>, tonic::Status>
+where
+    ChT: GrpcService<TonicBody> + Clone,
     ChT::Error: Into<StdError>,
     ChT::ResponseBody: Body<Data = Bytes> + Send + 'static,
     <ChT::ResponseBody as Body>::Error: Into<StdError> + Send,
@@ -561,12 +823,14 @@ where
             }),
             pool_types: vec![],
         },
+        None,
+        options,
     )
     .await
 }
 
 fn validate_manifest(manifest: &Manifest, network: &str) -> Result<(), CdnError> {
-    if manifest.format_version != FORMAT_VERSION {
+    if !matches!(manifest.format_version, FORMAT_VERSION | INDEX_FORMAT_VERSION | MULTI_SIZE_FORMAT_VERSION) {
         return Err(CdnError::Unsupported(format!("manifest format version {}", manifest.format_version)));
     }
     if manifest.network != network {
@@ -576,9 +840,6 @@ fn validate_manifest(manifest: &Manifest, network: &str) -> Result<(), CdnError>
         return Err(CdnError::Unsupported("manifest does not provide the shielded-default profile".to_owned()));
     }
     validate_hash_text(&manifest.genesis_hash, "manifest genesis")?;
-    if manifest.chunk_size == 0 {
-        return Err(CdnError::Invalid("manifest chunk size is zero".to_owned()));
-    }
     if manifest.first_height > manifest.published_through {
         return Err(CdnError::Invalid("manifest published range is empty".to_owned()));
     }
@@ -586,9 +847,57 @@ fn validate_manifest(manifest: &Manifest, network: &str) -> Result<(), CdnError>
         .published_through
         .checked_add(1)
         .ok_or_else(|| CdnError::Invalid("manifest published range overflows".to_owned()))?;
-    if !manifest.first_height.is_multiple_of(manifest.chunk_size) || !published_end.is_multiple_of(manifest.chunk_size) {
+    if manifest.format_version < MULTI_SIZE_FORMAT_VERSION
+        && (manifest.chunk_size == 0
+            || !manifest.first_height.is_multiple_of(manifest.chunk_size)
+            || !published_end.is_multiple_of(manifest.chunk_size))
+    {
         return Err(CdnError::Invalid("manifest published range is not chunk-aligned".to_owned()));
     }
+    if manifest.format_version >= INDEX_FORMAT_VERSION {
+        let directories = manifest.subtree_roots.as_ref().ok_or_else(|| CdnError::Invalid("missing subtree root directories".to_owned()))?;
+        for directory in directories.iter().flatten() {
+            validate_object_path(&directory.path)?;
+            validate_sha256_text(&directory.sha256, "subtree root directory")?;
+        }
+    }
+    if manifest.format_version == MULTI_SIZE_FORMAT_VERSION {
+        let mut sizes = std::collections::BTreeSet::new();
+        let mut ranges = Vec::new();
+        for set in &manifest.chunk_sets {
+            if set.chunk_size == 0 || !sizes.insert(set.chunk_size) {
+                return Err(CdnError::Invalid("invalid or duplicate chunk size".to_owned()));
+            }
+            let mut previous_end = manifest.first_height;
+            for index in &set.indexes {
+                validate_object_path(&index.path)?;
+                validate_sha256_text(&index.sha256, "index")?;
+                if index.start_height < previous_end
+                    || index.start_height >= index.end_height_exclusive
+                    || index.end_height_exclusive > published_end
+                    || !(index.end_height_exclusive - index.start_height).is_multiple_of(set.chunk_size)
+                    || !index.path.starts_with(&format!("indexes/{}/", set.chunk_size))
+                {
+                    return Err(CdnError::Invalid("invalid v3 index range or path".to_owned()));
+                }
+                previous_end = index.end_height_exclusive;
+                ranges.push((index.start_height, index.end_height_exclusive));
+            }
+        }
+        ranges.sort_unstable();
+        let mut covered = manifest.first_height;
+        for (start, end) in ranges {
+            if start > covered {
+                break;
+            }
+            covered = covered.max(end);
+        }
+        if covered != published_end {
+            return Err(CdnError::Invalid("v3 indexes do not cover the published range".to_owned()));
+        }
+        return Ok(());
+    }
+    let mut next = manifest.first_height;
     for index in &manifest.indexes {
         validate_object_path(&index.path)?;
         validate_sha256_text(&index.sha256, "index")?;
@@ -598,17 +907,25 @@ fn validate_manifest(manifest: &Manifest, network: &str) -> Result<(), CdnError>
         if index.start_height < manifest.first_height || index.end_height_exclusive > published_end {
             return Err(CdnError::Invalid("manifest index lies outside the published range".to_owned()));
         }
+        if manifest.format_version == INDEX_FORMAT_VERSION && index.start_height != next {
+            return Err(CdnError::Invalid("manifest index ranges are not contiguous".to_owned()));
+        }
+        next = index.end_height_exclusive;
+    }
+    if manifest.format_version == INDEX_FORMAT_VERSION && next != published_end {
+        return Err(CdnError::Invalid("manifest indexes do not cover the published range".to_owned()));
     }
     Ok(())
 }
 
-fn validate_index(index: &ChunkIndex, index_ref: &IndexRef, network: &str) -> Result<(), CdnError> {
-    if index.format_version != FORMAT_VERSION || index.network != network || index.profile != PROFILE {
+fn validate_index(index: &ChunkIndex, index_ref: &IndexRef, manifest: &Manifest, chunk_size: u64) -> Result<(), CdnError> {
+    if index.format_version != manifest.format_version || index.network != manifest.network || index.profile != PROFILE {
         return Err(CdnError::Invalid("index metadata mismatch".to_owned()));
     }
     if index.start_height != index_ref.start_height || index.end_height_exclusive != index_ref.end_height_exclusive {
         return Err(CdnError::Invalid("index range mismatch".to_owned()));
     }
+    let mut next = index.start_height;
     for chunk in &index.chunks {
         validate_object_path(&chunk.path)?;
         validate_sha256_text(&chunk.sha256, "chunk")?;
@@ -620,6 +937,23 @@ fn validate_index(index: &ChunkIndex, index_ref: &IndexRef, network: &str) -> Re
         {
             return Err(CdnError::Invalid("index contains an invalid chunk range".to_owned()));
         }
+        if index.format_version >= INDEX_FORMAT_VERSION {
+            if chunk.start_height != next || chunk.end_height_exclusive - chunk.start_height != chunk_size {
+                return Err(CdnError::Invalid("index chunk ranges do not match the manifest".to_owned()));
+            }
+            if index.format_version == MULTI_SIZE_FORMAT_VERSION
+                && !chunk.path.starts_with(&format!("chunks/{chunk_size}/"))
+            {
+                return Err(CdnError::Invalid("v3 chunk path does not match its size".to_owned()));
+            }
+            let tree_state = chunk.tree_state.as_ref().ok_or_else(|| CdnError::Invalid("index chunk is missing its TreeState".to_owned()))?;
+            validate_object_path(&tree_state.path)?;
+            validate_sha256_text(&tree_state.sha256, "TreeState")?;
+        }
+        next = chunk.end_height_exclusive;
+    }
+    if index.format_version >= INDEX_FORMAT_VERSION && next != index.end_height_exclusive {
+        return Err(CdnError::Invalid("chunks do not cover the index range".to_owned()));
     }
     Ok(())
 }
@@ -647,7 +981,7 @@ fn validate_chunk(chunk: &CompactBlockChunk, chunk_ref: &ChunkRef, network: &str
     Ok(())
 }
 
-fn validate_sequence(blocks: &[CompactBlock], start: u64, end_exclusive: u64, expected_prev_hash: Option<BlockHash>) -> Result<(), CdnError> {
+pub(crate) fn validate_sequence(blocks: &[CompactBlock], start: u64, end_exclusive: u64, expected_prev_hash: Option<BlockHash>) -> Result<(), CdnError> {
     let expected_len = end_exclusive
         .checked_sub(start)
         .ok_or_else(|| CdnError::Invalid("descending block range".to_owned()))?;
@@ -725,13 +1059,26 @@ async fn fetch_bytes(url: &str, timeout: Duration, max_bytes: usize) -> Result<V
     use wasm_bindgen::{JsCast, JsValue};
     use wasm_bindgen_futures::JsFuture;
 
+    struct FetchAbort(Option<web_sys::AbortController>);
+    impl Drop for FetchAbort {
+        fn drop(&mut self) {
+            if let Some(controller) = &self.0 {
+                controller.abort();
+            }
+        }
+    }
+
     let global = js_sys::global();
     let fetch = Reflect::get(&global, &JsValue::from_str("fetch"))
         .map_err(|error| CdnError::Http(format!("fetch lookup failed: {error:?}")))?
         .dyn_into::<Function>()
         .map_err(|_| CdnError::Http("global fetch is unavailable".to_owned()))?;
+    let controller = web_sys::AbortController::new().map_err(|error| CdnError::Http(format!("fetch controller failed: {error:?}")))?;
+    let request = web_sys::RequestInit::new();
+    request.set_signal(Some(&controller.signal()));
+    let mut abort = FetchAbort(Some(controller));
     let promise = fetch
-        .call1(&global, &JsValue::from_str(url))
+        .call2(&global, &JsValue::from_str(url), request.as_ref())
         .map_err(|error| CdnError::Http(format!("fetch call failed: {error:?}")))?
         .dyn_into::<Promise>()
         .map_err(|_| CdnError::Http("fetch did not return a Promise".to_owned()))?;
@@ -760,6 +1107,7 @@ async fn fetch_bytes(url: &str, timeout: Duration, max_bytes: usize) -> Result<V
         .await
         .map_err(|_| CdnError::Http("response body timed out".to_owned()))?
         .map_err(|error| CdnError::Http(format!("response body failed: {error:?}")))?;
+    abort.0 = None;
     let bytes = Uint8Array::new(&buffer);
     if bytes.length() as usize > max_bytes {
         return Err(CdnError::Invalid(format!(
@@ -770,13 +1118,31 @@ async fn fetch_bytes(url: &str, timeout: Duration, max_bytes: usize) -> Result<V
     Ok(bytes.to_vec())
 }
 
-#[cfg(all(not(target_arch = "wasm32"), not(feature = "native-sdk")))]
-async fn fetch_bytes(_url: &str, _timeout: Duration, _max_bytes: usize) -> Result<Vec<u8>, CdnError> {
-    Err(CdnError::Unsupported("CDN HTTP fetch is only available in WASM builds".to_owned()))
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(crate) static HISTORY_FIXTURE: std::sync::OnceLock<BTreeMap<String, Vec<u8>>> = std::sync::OnceLock::new();
+
+#[cfg(not(target_arch = "wasm32"))]
+async fn fetch_bytes(url: &str, timeout: Duration, max_bytes: usize) -> Result<Vec<u8>, CdnError> {
+    #[cfg(test)]
+    if let Some(path) = url.strip_prefix("https://history.fixture.invalid/compact-blocks/") {
+        return HISTORY_FIXTURE
+            .get()
+            .and_then(|objects| objects.get(path))
+            .filter(|body| body.len() <= max_bytes)
+            .cloned()
+            .ok_or_else(|| CdnError::Http(format!("missing history fixture {path}")));
+    }
+    #[cfg(not(feature = "native-sdk"))]
+    {
+        let _ = (url, timeout, max_bytes);
+        Err(CdnError::Unsupported("CDN HTTP fetch is only available in WASM builds".to_owned()))
+    }
+    #[cfg(feature = "native-sdk")]
+    fetch_native_bytes(url, timeout, max_bytes).await
 }
 
 #[cfg(all(not(target_arch = "wasm32"), feature = "native-sdk"))]
-async fn fetch_bytes(url: &str, timeout: Duration, max_bytes: usize) -> Result<Vec<u8>, CdnError> {
+async fn fetch_native_bytes(url: &str, timeout: Duration, max_bytes: usize) -> Result<Vec<u8>, CdnError> {
     use zcash_voting::platform::{HttpTransport, OwnedHttpRequest, RequestKind};
 
     let response = crate::native_http::NativeHttp
@@ -800,6 +1166,14 @@ async fn fetch_bytes(url: &str, timeout: Duration, max_bytes: usize) -> Result<V
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::{Arc, Mutex};
+    use tokio::sync::Notify;
+    use tonic::{
+        Streaming,
+        body::Body,
+        codec::{DecodeBuf, Decoder, EncodeBody},
+        codegen::BoxFuture,
+    };
 
     fn block(height: u64, hash_byte: u8, prev_hash_byte: u8) -> CompactBlock {
         CompactBlock {
@@ -807,6 +1181,236 @@ mod tests {
             hash: vec![hash_byte; 32],
             prev_hash: vec![prev_hash_byte; 32],
             ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn downloads_chunks_in_a_bounded_window_and_returns_them_in_height_order() {
+        let release_first = Arc::new(Notify::new());
+        let rpc = ChunkRpc {
+            hold_first: Some(release_first.clone()),
+            ..Default::default()
+        };
+        let client = CompactTxStreamerClient::new(rpc.clone());
+        let download = fetch_lightwalletd(&client, range(1_000, 3_200), None, BlockDownloadOptions::default());
+        futures_util::pin_mut!(download);
+
+        assert!(futures_util::poll!(download.as_mut()).is_pending());
+        {
+            let state = rpc.state.lock().unwrap();
+            assert_eq!(
+                state.attempts,
+                BTreeMap::from([((1_000, 1_500), 1), ((1_500, 2_000), 1), ((2_000, 2_500), 1), ((2_500, 3_000), 1)])
+            );
+            assert_eq!(state.responses, vec![1_500, 2_000, 2_500]);
+        }
+
+        release_first.notify_one();
+        let blocks = download.await.unwrap();
+        assert_eq!(rpc.state.lock().unwrap().attempts.get(&(3_000, 3_200)), Some(&1));
+        validate_sequence(&blocks, 1_000, 3_200, Some(BlockHash([999u64 as u8; 32]))).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_failed_chunk_is_retried_without_restarting_the_download() {
+        let rpc = ChunkRpc {
+            fail_first_range: Some((1_500, 2_000)),
+            ..Default::default()
+        };
+        let client = CompactTxStreamerClient::new(rpc.clone());
+
+        let blocks = fetch_lightwalletd(&client, range(1_000, 2_200), None, BlockDownloadOptions::default())
+            .await
+            .expect("a chunk that fails once must be retried");
+
+        validate_sequence(&blocks, 1_000, 2_200, None).unwrap();
+        assert_eq!(
+            rpc.state.lock().unwrap().attempts,
+            BTreeMap::from([((1_000, 1_500), 1), ((1_500, 2_000), 2), ((2_000, 2_200), 1)])
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failed_chunk_is_returned_to_wallet_failover_after_one_attempt() {
+        let rpc = ChunkRpc {
+            fail_first_range: Some((1_000, 1_500)),
+            ..Default::default()
+        };
+        let client = CompactTxStreamerClient::new(rpc.clone());
+        let options = BlockDownloadOptions {
+            failover: true,
+            ..Default::default()
+        };
+
+        let error = fetch_lightwalletd(&client, range(1_000, 1_500), None, options).await.unwrap_err();
+
+        assert_eq!(error.code(), tonic::Code::Unavailable);
+        assert_eq!(rpc.state.lock().unwrap().attempts, BTreeMap::from([((1_000, 1_500), 1)]));
+    }
+
+    #[tokio::test]
+    async fn a_short_rpc_range_is_returned_to_wallet_failover() {
+        for end_exclusive in [1_500, 3_500] {
+            let requested = (1_000, end_exclusive);
+            let rpc = ChunkRpc {
+                short_range: Some(requested),
+                ..Default::default()
+            };
+            let mut client = CompactTxStreamerClient::new(rpc.clone());
+            let mut source = CdnFallbackBlockSource::new(
+                Network::MainNetwork,
+                None,
+                BlockDownloadOptions {
+                    failover: true,
+                    ..Default::default()
+                },
+            );
+
+            let error = source.fetch_range(&mut client, range(1_000, end_exclusive), None).await.unwrap_err();
+
+            assert_eq!(error.code(), tonic::Code::Unavailable);
+            assert!(error.message().contains("received 1"));
+            assert_eq!(rpc.state.lock().unwrap().attempts, BTreeMap::from([(requested, 1)]));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_healthy_large_range_uses_a_single_stream() {
+        let rpc = ChunkRpc::default();
+        let client = CompactTxStreamerClient::new(rpc.clone());
+        let blocks = fetch_lightwalletd(&client, range(1_000, 6_000), None, BlockDownloadOptions::default())
+            .await
+            .unwrap();
+        validate_sequence(&blocks, 1_000, 6_000, None).unwrap();
+        assert_eq!(rpc.state.lock().unwrap().attempts, BTreeMap::from([((1_000, 6_000), 1)]));
+    }
+
+    #[tokio::test]
+    async fn a_failed_large_stream_falls_back_to_bounded_chunks() {
+        let rpc = ChunkRpc {
+            fail_first_range: Some((1_000, 3_500)),
+            ..Default::default()
+        };
+        let client = CompactTxStreamerClient::new(rpc.clone());
+        let blocks = fetch_lightwalletd(&client, range(1_000, 3_500), None, BlockDownloadOptions::default())
+            .await
+            .unwrap();
+        validate_sequence(&blocks, 1_000, 3_500, None).unwrap();
+        assert_eq!(
+            rpc.state.lock().unwrap().attempts,
+            BTreeMap::from([
+                ((1_000, 3_500), 1),
+                ((1_000, 1_500), 1),
+                ((1_500, 2_000), 1),
+                ((2_000, 2_500), 1),
+                ((2_500, 3_000), 1),
+                ((3_000, 3_500), 1)
+            ])
+        );
+    }
+
+    /// Splitting a download must keep every field of the request the caller made.
+    #[test]
+    fn a_chunk_preserves_the_callers_request() {
+        let mut original = range(1_000, 5_000);
+        original.pool_types = vec![service::PoolType::Sapling as i32];
+
+        let chunk = chunk_range(&original, 1_500, 2_000);
+
+        assert_eq!(chunk.start.as_ref().map(|id| id.height), Some(1_500));
+        assert_eq!(chunk.end.as_ref().map(|id| id.height), Some(1_999));
+        assert_eq!(chunk.pool_types, original.pool_types);
+    }
+
+    fn range(start: u64, end_exclusive: u64) -> service::BlockRange {
+        service::BlockRange {
+            start: Some(service::BlockId { height: start, hash: vec![] }),
+            end: Some(service::BlockId {
+                height: end_exclusive - 1,
+                hash: vec![],
+            }),
+            pool_types: vec![],
+        }
+    }
+
+    #[derive(Clone, Default)]
+    struct ChunkRpc {
+        state: Arc<Mutex<ChunkRpcState>>,
+        hold_first: Option<Arc<Notify>>,
+        fail_first_range: Option<(u64, u64)>,
+        short_range: Option<(u64, u64)>,
+    }
+
+    #[derive(Default)]
+    struct ChunkRpcState {
+        attempts: BTreeMap<(u64, u64), usize>,
+        responses: Vec<u64>,
+    }
+
+    struct RangeDecoder;
+
+    impl Decoder for RangeDecoder {
+        type Item = service::BlockRange;
+        type Error = tonic::Status;
+
+        fn decode(&mut self, src: &mut DecodeBuf<'_>) -> Result<Option<Self::Item>, Self::Error> {
+            service::BlockRange::decode(src)
+                .map(Some)
+                .map_err(|error| tonic::Status::internal(error.to_string()))
+        }
+    }
+
+    struct BlockEncoder;
+
+    impl tonic::codec::Encoder for BlockEncoder {
+        type Item = CompactBlock;
+        type Error = tonic::Status;
+
+        fn encode(&mut self, item: Self::Item, dst: &mut tonic::codec::EncodeBuf<'_>) -> Result<(), Self::Error> {
+            prost::Message::encode(&item, dst).map_err(|error| tonic::Status::internal(error.to_string()))
+        }
+    }
+
+    impl tonic::client::GrpcService<Body> for ChunkRpc {
+        type ResponseBody = Body;
+        type Error = std::io::Error;
+        type Future = BoxFuture<tonic::codegen::http::Response<Body>, Self::Error>;
+
+        fn poll_ready(&mut self, _: &mut std::task::Context<'_>) -> std::task::Poll<Result<(), Self::Error>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn call(&mut self, request: tonic::codegen::http::Request<Body>) -> Self::Future {
+            let rpc = self.clone();
+            Box::pin(async move {
+                let mut request = Streaming::new_request(RangeDecoder, request.into_body(), None, None);
+                let (start, end_exclusive) = range_bounds(&request.message().await.unwrap().unwrap()).unwrap();
+                let attempt = {
+                    let mut state = rpc.state.lock().unwrap();
+                    let attempts = state.attempts.entry((start, end_exclusive)).or_default();
+                    *attempts += 1;
+                    *attempts
+                };
+                if start == 1_000
+                    && let Some(release_first) = rpc.hold_first
+                {
+                    release_first.notified().await;
+                }
+                rpc.state.lock().unwrap().responses.push(start);
+                let make_block = |height: u64| block(height, height as u8, (height - 1) as u8);
+                let blocks = if rpc.fail_first_range == Some((start, end_exclusive)) && attempt == 1 {
+                    stream::iter([Ok(make_block(start)), Err(tonic::Status::unavailable("synthetic chunk failure"))]).boxed()
+                } else if rpc.short_range == Some((start, end_exclusive)) {
+                    stream::iter([Ok(make_block(start))]).boxed()
+                } else {
+                    stream::iter((start..end_exclusive).map(move |height| Ok(make_block(height)))).boxed()
+                };
+                let body = Body::new(EncodeBody::new_server(BlockEncoder, blocks, None, Default::default(), None));
+                Ok(tonic::codegen::http::Response::builder()
+                    .header("content-type", "application/grpc")
+                    .body(body)
+                    .unwrap())
+            })
         }
     }
 
@@ -871,12 +1475,17 @@ mod tests {
     #[test]
     fn validates_chunk_request_concurrency() {
         let config = CompactBlockCdnConfig::new("https://cdn.example/compact-blocks/v1".to_owned(), None, None, None).unwrap();
-        assert_eq!(config.max_concurrent_chunk_requests, 4);
+        assert_eq!(config.max_concurrent_chunk_requests, 25);
 
-        for invalid in [0, 9] {
+        for valid in [1, 16, 25] {
+            let config = CompactBlockCdnConfig::new("https://cdn.example/compact-blocks/v1".to_owned(), None, None, Some(valid)).unwrap();
+            assert_eq!(config.max_concurrent_chunk_requests, valid);
+        }
+
+        for invalid in [0, 26] {
             let error = CompactBlockCdnConfig::new("https://cdn.example/compact-blocks/v1".to_owned(), None, None, Some(invalid))
                 .expect_err("out-of-range concurrency must fail");
-            assert!(error.contains("between 1 and 8"));
+            assert!(error.contains("between 1 and 25"));
         }
     }
 
@@ -903,6 +1512,50 @@ mod tests {
     }
 
     #[test]
+    fn plans_v3_from_actual_page_boundaries() {
+        let first = 99_700;
+        let boundary = 100_300;
+        let cutoff = 100_800;
+        let page = |size, start, end| IndexRef {
+            start_height: start,
+            end_height_exclusive: end,
+            path: format!("indexes/{size}/{start}-{end}.json"),
+            sha256: "00".repeat(32),
+        };
+        let manifest = Manifest {
+            format_version: MULTI_SIZE_FORMAT_VERSION,
+            network: "main".into(),
+            genesis_hash: "00".repeat(32),
+            profile: PROFILE.into(),
+            pool_types: vec![],
+            chunk_size: 0,
+            chunk_sets: vec![
+                ChunkSet { chunk_size: 100, indexes: vec![page(100, cutoff - 200, cutoff)] },
+                ChunkSet { chunk_size: 300, indexes: vec![page(300, first, boundary), page(300, boundary, cutoff - 200)] },
+            ],
+            first_height: first,
+            published_through: cutoff - 1,
+            indexes: vec![],
+            subtree_roots: Some([None, None, None]),
+        };
+        validate_manifest(&manifest, "main").unwrap();
+        assert_eq!(
+            manifest.plan(100_250, 100_850).unwrap(),
+            [
+                SourceSegment::Cdn { start: 100_250, end_exclusive: 100_300, chunk_start: 100_000, chunk_end_exclusive: 100_300 },
+                SourceSegment::Cdn { start: 100_300, end_exclusive: 100_600, chunk_start: 100_300, chunk_end_exclusive: 100_600 },
+                SourceSegment::Cdn { start: 100_600, end_exclusive: 100_700, chunk_start: 100_600, chunk_end_exclusive: 100_700 },
+                SourceSegment::Cdn { start: 100_700, end_exclusive: 100_800, chunk_start: 100_700, chunk_end_exclusive: 100_800 },
+                SourceSegment::Lightwalletd { start: 100_800, end_exclusive: 100_850 },
+            ],
+        );
+
+        let mut missing_page = manifest;
+        missing_page.chunk_sets[1].indexes.remove(1);
+        assert!(validate_manifest(&missing_page, "main").is_err());
+    }
+
+    #[test]
     fn rejects_manifest_height_overflow() {
         let manifest = Manifest {
             format_version: FORMAT_VERSION,
@@ -911,9 +1564,11 @@ mod tests {
             profile: PROFILE.to_owned(),
             pool_types: vec![],
             chunk_size: 1,
+            chunk_sets: vec![],
             first_height: 0,
             published_through: u64::MAX,
             indexes: vec![],
+            subtree_roots: None,
         };
         assert!(validate_manifest(&manifest, "test").is_err());
     }
@@ -960,6 +1615,7 @@ mod tests {
             uncompressed_size: chunk.encoded_len(),
             first_block_hash: hex::encode([2; 32]),
             last_block_hash: hex::encode([3; 32]),
+            tree_state: None,
         };
 
         let error = validate_chunk(&chunk, &chunk_ref, "test", &[9; 32]).expect_err("genesis mismatch must fail");

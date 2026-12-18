@@ -4,6 +4,7 @@ pub(crate) mod network;
 pub(crate) mod persistence;
 #[cfg(any(target_arch = "wasm32", feature = "native-sdk"))]
 mod pir_transport;
+mod progress;
 #[cfg(any(feature = "wasm-parallel", feature = "native-sdk"))]
 pub(crate) mod proof_executor;
 pub(crate) mod session;

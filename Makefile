@@ -10,6 +10,10 @@ build-voting-wasm:
 	wasm-pack build --target web --release --out-dir pkg --features wasm-parallel,voting -Z build-std=panic_abort,std --locked
 	node tests/check_wasm_imports.mjs pkg/zcash_wallet_wasm_bg.wasm
 
+build-bonsai-wasm:
+	wasm-pack build --target web --release --out-dir pkg --features wasm-parallel,voting,bonsai -Z build-std=panic_abort,std --locked
+	node tests/check_wasm_imports.mjs pkg/zcash_wallet_wasm_bg.wasm
+
 build-voting-sequential:
 	wasm-pack build --target web --release --out-dir pkg-sequential --no-default-features --features voting -Z build-std=panic_abort,std
 	node tests/check_wasm_imports.mjs pkg-sequential/zcash_wallet_wasm_bg.wasm
@@ -91,4 +95,4 @@ clean-cargo:
 clean: clean-cargo
 	rm -rf pkg pkg-* wasm-dist
 
-.PHONY: clean clean-cargo build lint check serve test-native build-wasm build-voting-wasm build-voting-sequential build-voting-proof build-frost-wasm build-all-wasm check-frost check-all test-frost build-vault-wasm test-vault-wasm test-voting-browser
+.PHONY: clean clean-cargo build lint check serve test-native build-wasm build-voting-wasm build-bonsai-wasm build-voting-sequential build-voting-proof build-frost-wasm build-all-wasm check-frost check-all test-frost build-vault-wasm test-vault-wasm test-voting-browser

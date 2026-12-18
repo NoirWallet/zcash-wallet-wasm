@@ -12,7 +12,7 @@ crate-type = ["rlib", "cdylib"]
 [dependencies]
 # Keys and addresses only. No builder, no prover, no wallet database: every device derives the same
 # keyset from the same two inputs, and that is all this tier does.
-orchard = { version = "0.16", default-features = false, features = ["std"] }
+orchard = { version = "=0.17.0-pre.0", default-features = false, features = ["std"] }
 # `zcash_address` has no pool features, so the constructors used here do not change shape when this
 # crate is linked next to the wallet (which enables transparent-inputs, expiry metadata, and so on).
 # That is not hypothetical: `zcash_keys::address::UnifiedAddress::from_receivers` gains an

@@ -10,7 +10,7 @@ publish = false
 crate-type = ["rlib", "cdylib"]
 
 [dependencies]
-orchard = { version = "0.16", features = ["circuit"] }
+orchard = { version = "=0.17.0-pre.0", features = ["circuit"] }
 pczt = { path = "../../librustzcash/pczt", default-features = false, features = ["std", "orchard", "io-finalizer", "zcp-builder", "prover", "signer"] }
 zcash_primitives = { path = "../../librustzcash/zcash_primitives", default-features = false, features = ["std", "circuits", "multicore"] }
 zcash_protocol = { path = "../../librustzcash/components/zcash_protocol", default-features = false }

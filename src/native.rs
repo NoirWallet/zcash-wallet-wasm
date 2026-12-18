@@ -44,7 +44,7 @@ impl SpendingKey {
     }
 
     fn proof_key(self) -> Result<crate::bindgen::ProofGenerationKey, Error> {
-        Ok(self.derive()?.to_sapling_proof_generation_key())
+        self.derive()?.to_sapling_proof_generation_key()
     }
 }
 
@@ -337,6 +337,7 @@ async fn dispatch(sessions: &mut BTreeMap<u64, Session>, handle: u64, call: Call
                 confirmations_policy,
                 compact_block_cdn,
                 zero_indexer_options,
+                Value::Null,
             )?;
             crate::wallet::durability::install(persist_wallet_checkpoint);
             crate::wallet::durability::require_snapshot();
@@ -624,7 +625,7 @@ mod tests {
                 r#"{{"method":"wallet","call":{{"method":"oneclick_pczt_orchard_migration","account_id":0,"to_address":"utest1x","usk":{key},"seed_fp":[],"sapling_proof_gen_key":null,"memo":null,"marginal_fee_zats":0,"expiry_delta_blocks":null}}}}"#
             ),
             format!(
-                r#"{{"method":"wallet","call":{{"method":"oneclick_transfer","account_id":0,"to_address":"utest1x","value":0,"usk":{key},"funding_source":"shielded","memo":null,"marginal_fee_zats":null,"expiry_delta_blocks":null}}}}"#
+                r#"{{"method":"wallet","call":{{"method":"oneclick_transfer","account_id":0,"to_address":"utest1x","value":0,"usk":{key},"funding_source":"shielded","memo":null,"marginal_fee_zats":5000,"approved_fee_zats":10000,"expiry_delta_blocks":null}}}}"#
             ),
             r#"{"method":"wallet","call":{"method":"pczt_prove_and_send","pczt":[]}}"#.to_string(),
         ];

@@ -7,10 +7,10 @@ use ::transparent::{
     address::TransparentAddress,
     bundle::{OutPoint, TxOut},
 };
-use transparent::keys::TransparentKeyScope;
+use zcash_keys::keys::transparent::TransparentKeyScope;
 use zcash_client_backend::wallet::WalletTransparentOutput;
 
-use zcash_protocol::{TxId, consensus::BlockHeight};
+use zcash_protocol::{TxId, consensus::BlockHeight, value::Zatoshis};
 
 use super::AccountId;
 use crate::Error;
@@ -54,7 +54,7 @@ impl DerefMut for TransparentReceivedOutputs {
 }
 
 /// A junction table between received transparent outputs and the transactions that spend them.
-#[derive(Debug, Default, PartialEq)]
+#[derive(Debug, Default, Clone, PartialEq)]
 pub struct TransparentReceivedOutputSpends(pub(crate) BTreeMap<OutPoint, TxId>);
 
 impl TransparentReceivedOutputSpends {
@@ -92,7 +92,7 @@ pub struct ReceivedTransparentOutput {
     // The key scope at which the address was derived
     pub(crate) key_scope: TransparentKeyScope,
     // script, value_zat
-    pub(crate) txout: TxOut,
+    pub(crate) txout: TxOut<Zatoshis>,
     /// The maximum block height at which this TXO was either
     /// observed to be a member of the UTXO set at the start of the block, or observed
     /// to be an output of a transaction mined in the block. This is intended to be used to
@@ -107,7 +107,7 @@ impl ReceivedTransparentOutput {
         account_id: AccountId,
         address: TransparentAddress,
         key_scope: TransparentKeyScope,
-        txout: TxOut,
+        txout: TxOut<Zatoshis>,
         max_observed_unspent_height: BlockHeight,
     ) -> Self {
         Self {
@@ -141,7 +141,7 @@ impl ReceivedTransparentOutput {
 ///
 /// Output may be attempted to be spent in multiple transactions, even though only one will ever be mined
 /// which is why can cannot just rely on TransparentReceivedOutputSpends or implement this as as map
-#[derive(Debug, Default, PartialEq)]
+#[derive(Debug, Default, Clone, PartialEq)]
 pub struct TransparentSpendCache(pub(crate) BTreeSet<(TxId, OutPoint)>);
 
 impl TransparentSpendCache {
@@ -228,8 +228,8 @@ mod serialization {
             .ok_or_else(|| Error::CorruptedData(format!("invalid transparent key scope {scope}")))
     }
 
-    impl From<TxOut> for proto::TxOut {
-        fn from(txout: TxOut) -> Self {
+    impl From<TxOut<Zatoshis>> for proto::TxOut {
+        fn from(txout: TxOut<Zatoshis>) -> Self {
             Self {
                 script: txout.script_pubkey().0.0.clone(),
                 value: u64::from(txout.value()),
@@ -237,7 +237,7 @@ mod serialization {
         }
     }
 
-    impl TryFrom<proto::TxOut> for TxOut {
+    impl TryFrom<proto::TxOut> for TxOut<Zatoshis> {
         type Error = crate::Error;
 
         fn try_from(txout: proto::TxOut) -> Result<Self, Self::Error> {

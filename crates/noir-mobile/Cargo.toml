@@ -10,9 +10,9 @@ crate-type = ["lib", "staticlib", "cdylib"]
 rand_core = { version = "0.6", features = ["getrandom"] }
 uniffi = "0.29"
 thiserror = "2"
-orchard = { version = "0.16", default-features = false }
-zcash_address = { version = "0.14.0", default-features = false }
-zcash_protocol = { version = "0.11", default-features = false }
+orchard = { version = "=0.17.0-pre.0", default-features = false }
+zcash_address = { path = "../../librustzcash/components/zcash_address", default-features = false }
+zcash_protocol = { version = "=0.12.0-pre.0", default-features = false }
 pczt = { version = "0.10", default-features = false, features = ["orchard", "sapling", "transparent", "signer"] }
 zeroize = "1"
 snow = { version = "0.9", default-features = false, features = ["default-resolver"] }
@@ -58,7 +58,7 @@ strip = true
 
 [dev-dependencies]
 hex = "0.4"
-zcash_primitives = { version = "0.31", default-features = false, features = ["std"] }
+zcash_primitives = { version = "=0.32.0-pre.0", default-features = false, features = ["std"] }
 vault-fixtures = { path = "../vault-fixtures" }
 rand = { version = "0.10", features = ["sys_rng"] }
 pczt = { version = "0.10", default-features = false, features = ["std", "orchard", "signer", "io-finalizer", "zcp-builder"] }

@@ -109,7 +109,7 @@ pub fn extract_alphas(pczt: &Pczt) -> Result<Vec<[u8; 32]>, CreateError> {
 
 /// The shielded sighash of a PCZT, recomputed by the Signer role.
 pub fn shielded_sighash(pczt: Pczt) -> Result<[u8; 32], CreateError> {
-    Ok(Signer::new(pczt).map_err(|_| CreateError::Unreadable)?.shielded_sighash())
+    Signer::new(pczt).and_then(|signer| signer.shielded_sighash()).map_err(|_| CreateError::Unreadable)
 }
 
 /// Turn a proven PCZT into what the coordinator sends and what it keeps.

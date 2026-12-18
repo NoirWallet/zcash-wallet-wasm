@@ -37,7 +37,7 @@ impl std::error::Error for SighashError {}
 /// Recompute the shielded sighash from the PCZT alone.
 pub fn shielded_sighash(pczt: Pczt) -> Result<[u8; 32], SighashError> {
     let signer = Signer::new(pczt).map_err(|_| SighashError::Uncomputable)?;
-    Ok(signer.shielded_sighash())
+    signer.shielded_sighash().map_err(|_| SighashError::Uncomputable)
 }
 
 /// Recompute and compare against a coordinator-supplied digest.

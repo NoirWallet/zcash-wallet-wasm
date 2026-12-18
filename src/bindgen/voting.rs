@@ -49,6 +49,17 @@ fn value(value: &impl serde::Serialize) -> Result<BindingValue, BindingValue> {
     crate::bindgen::value::to_value(value).map_err(|_| VotingApiError::new(VotingErrorCode::RecoveryConflict).into())
 }
 
+#[cfg(all(feature = "wasm-parallel", target_arch = "wasm32"))]
+#[wasm_bindgen(js_name = warmVoteProvingCache)]
+/// Warms the shared ZKP2 proving cache. Call after `initThreadPool` resolves.
+pub async fn warm_vote_proving_cache() -> Result<(), JsValue> {
+    use zcash_voting::proof_executor::ProofExecutor;
+    crate::voting::proof_executor::RayonProofExecutor
+        .prove((), |()| zcash_voting::warm_zkp2_proving_cache())
+        .await
+        .map_err(|_| VotingApiError::new(VotingErrorCode::ProofFailed).into())
+}
+
 // Keep wasm-bindgen parameter and method metadata visible to the outer macro.
 macro_rules! impl_web_voting_session {
     ($($binding:ident)?) => {
@@ -74,6 +85,15 @@ macro_rules! impl_web_voting_session {
             $(#[$binding(getter, js_name = storageKey)])?
             pub fn storage_key(&self) -> String {
                 self.inner.storage_key()
+            }
+
+            #[cfg(target_arch = "wasm32")]
+            /// Receives submission progress as `(stage, elapsedMs, completed, total)`.
+            /// A negative `elapsedMs` indicates work is in progress. Proof counters are
+            /// zero for stage-level events. Pass `null` to clear the listener.
+            $(#[$binding(js_name = setProgressListener)])?
+            pub fn set_progress_listener(&self, listener: Option<js_sys::Function>) {
+                self.inner.submission_progress.set_listener(listener);
             }
 
             $(#[$binding(js_name = exportState)])?

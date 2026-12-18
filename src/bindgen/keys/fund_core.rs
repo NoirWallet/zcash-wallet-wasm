@@ -42,10 +42,9 @@ macro_rules! impl_unified_spending_key {
                 }
             }
 
-            pub fn to_sapling_proof_generation_key(&self) -> ProofGenerationKey {
-                ProofGenerationKey {
-                    inner: self.inner.sapling().expsk().proof_generation_key(),
-                }
+            pub fn to_sapling_proof_generation_key(&self) -> Result<ProofGenerationKey, Error> {
+                let sapling = self.inner.sapling().ok_or_else(|| Error::Generic("Sapling spending key unavailable".into()))?;
+                Ok(ProofGenerationKey { inner: sapling.expsk().proof_generation_key() })
             }
 
             // /// Encode the Sapling Extended Spending Key to Bech32 format
@@ -97,7 +96,7 @@ macro_rules! impl_unified_spending_key {
             // /// # Returns
             // /// String in WIF format
             // pub fn encode_transparent_secret_key(&self, network: &str) -> Result<String, Error> {
-            //     use transparent::keys::NonHardenedChildIndex;
+            //     use zcash_keys::keys::transparent::NonHardenedChildIndex;
 
             //     let network = Network::from_str(network)?;
             //     let account_priv_key = self.inner.transparent();

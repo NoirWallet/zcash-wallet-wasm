@@ -5,6 +5,8 @@
 use crate::bindgen::value::BindingValue;
 #[cfg(not(all(feature = "native-sdk", not(target_arch = "wasm32"))))]
 use std::cell::RefCell;
+#[cfg(target_arch = "wasm32")]
+use std::collections::VecDeque;
 use std::num::NonZeroU32;
 #[cfg(not(all(feature = "native-sdk", not(target_arch = "wasm32"))))]
 use std::rc::Rc;
@@ -13,13 +15,15 @@ use std::time::Duration;
 
 use crate::bindgen::sign::pczt_sign_inner;
 use crate::bindgen::{Pczt as WasmPczt, ProofGenerationKey, SeedFingerprint};
-use crate::compact_block_source::CompactBlockCdnConfig;
-use crate::wallet::{DEFAULT_ZERO_INDEXER_SEND_TIMEOUT, TransferFundingSource};
+use crate::compact_block_source::{CompactBlockCdnConfig, DEFAULT_BLOCK_STREAM_IDLE_TIMEOUT};
+use crate::wallet::{DEFAULT_ZERO_INDEXER_SEND_TIMEOUT, TransferFundingSource, TransparentHistoryMode};
 use crate::{Error, Network, PRUNING_DEPTH, Wallet};
 
 use crate::rpc::Client;
 use nonempty::NonEmpty;
 use serde::{Deserialize, Serialize};
+#[cfg(not(all(feature = "native-sdk", not(target_arch = "wasm32"))))]
+use tonic_web_wasm_client::options::FetchOptions;
 #[cfg(not(all(feature = "native-sdk", not(target_arch = "wasm32"))))]
 use wasm_bindgen::prelude::*;
 
@@ -30,15 +34,87 @@ use zcash_address::ZcashAddress;
 use zcash_client_backend::data_api::wallet::ConfirmationsPolicy;
 use zcash_client_backend::data_api::{InputSource, WalletRead, WalletWrite};
 use zcash_client_backend::fees::StandardFeeRule;
-use zcash_client_backend::proto::service::ChainSpec;
-#[cfg(not(all(feature = "native-sdk", not(target_arch = "wasm32"))))]
+#[cfg(any(feature = "bonsai", not(all(feature = "native-sdk", not(target_arch = "wasm32")))))]
 use zcash_client_backend::proto::service::compact_tx_streamer_client::CompactTxStreamerClient;
 use zcash_client_memory::MemoryWalletDb;
 use zcash_primitives::transaction::TxId;
 
+#[cfg(target_arch = "wasm32")]
+type AppliedSyncJournal = (zcash_client_memory::ChainStateRevision, [u8; 32]);
+
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen]
+extern "C" {
+    #[wasm_bindgen(typescript_type = "Uint8Array | 'interrupted' | 'refresh-interrupted' | 'checkpoint-required' | 'rewound' | undefined")]
+    pub type InterruptibleSyncBatchResult;
+    #[wasm_bindgen(typescript_type = "TransparentHistorySliceResult")]
+    pub type JsTransparentHistorySliceResult;
+}
+
+#[cfg(target_arch = "wasm32")]
+fn sync_journal_digest(entry: &[u8]) -> [u8; 32] {
+    use sha2::Digest;
+    sha2::Sha256::digest(entry).into()
+}
+
+#[cfg(not(all(feature = "native-sdk", not(target_arch = "wasm32"))))]
+// Backstop for the ZeroIndexer fetch client. Wallet operations bound its individual attempts.
+const ZERO_INDEXER_FETCH_TIMEOUT: Duration = Duration::from_secs(600);
+const DEFAULT_LIGHTWALLETD_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+const DEFAULT_LIGHTWALLETD_STREAM_TOTAL_TIMEOUT: Duration = Duration::from_secs(600);
+
 pub type MemoryWallet<T> = Wallet<MemoryWalletDb<Network>, T>;
 pub type AccountId = <MemoryWalletDb<Network> as WalletRead>::AccountId;
 pub type NoteRef = <MemoryWalletDb<Network> as InputSource>::NoteRef;
+
+#[derive(Serialize)]
+struct HistoryRow<T> {
+    #[serde(flatten)]
+    entry: T,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    funding_source: Option<&'static str>,
+}
+
+pub(crate) fn native_pq_payment(db: &MemoryWalletDb<Network>, account: AccountId, txid: TxId) -> Option<(&'static str, u64)> {
+    let tx = db.get_transaction(txid).ok()??;
+    let bundle = tx.transparent_bundle()?;
+    let [payment] = bundle.pq_outputs() else { return None };
+    if !bundle.pq_inputs().is_empty() {
+        return None;
+    }
+    let source = if bundle.vin().is_empty() {
+        if !bundle.vout().is_empty() {
+            return None;
+        }
+        "shielded"
+    } else {
+        if tx.sapling_bundle().is_some() || tx.orchard_bundle().is_some() || tx.ironwood_bundle().is_some() {
+            return None;
+        }
+        for output in bundle.vout() {
+            db.get_transparent_address_metadata(account, &output.recipient_address()?).ok()??;
+        }
+        "transparent"
+    };
+    Some((source, u64::from(payment.value())))
+}
+
+#[cfg(feature = "bonsai")]
+fn bonsai_input_error(error: zcash_client_memory::Error) -> Error {
+    match error {
+        // The availability check uses this variant when a locally stored transaction spent an input.
+        zcash_client_memory::Error::Other(_) => Error::BonsaiQuoteChanged,
+        other => other.into(),
+    }
+}
+
+#[cfg(feature = "bonsai")]
+fn bonsai_requote_if_insufficient(error: Error) -> Error {
+    match error {
+        Error::InsufficientTransferFunds(_) => Error::BonsaiQuoteChanged,
+        other => other,
+    }
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -61,6 +137,19 @@ struct CompactBlockCdnOptions {
 struct ZeroIndexerOptions {
     urls: Vec<String>,
     send_timeout_ms: Option<NonZeroU32>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct LightwalletdOptions {
+    #[serde(default)]
+    fallback_urls: Vec<String>,
+    transparent_history_concurrency: Option<usize>,
+    #[serde(default)]
+    transparent_history_mode: TransparentHistoryMode,
+    request_timeout_ms: Option<NonZeroU32>,
+    stream_idle_timeout_ms: Option<NonZeroU32>,
+    stream_total_timeout_ms: Option<NonZeroU32>,
 }
 
 impl TryFrom<CompactBlockCdnOptions> for CompactBlockCdnConfig {
@@ -102,13 +191,13 @@ export interface ConfirmationsPolicy {
 }
 
 export interface CompactBlockCdnOptions {
-    /** Root containing {network}/shielded-default/manifest.json. */
+    /** Dataset root. WASM appends /{network}/shielded-default/manifest.json. */
     baseUrl: string;
     /** Per-request timeout. Defaults to 30000. */
     requestTimeoutMs?: number;
     /** Maximum decompressed chunk size. Defaults to 128 MiB. */
     maxChunkBytes?: number;
-    /** Maximum concurrent CDN chunk requests. Defaults to 4; valid range is 1 through 8. */
+    /** Maximum concurrent CDN chunk requests. Defaults to 25 and accepts 1 through 25. */
     maxConcurrentChunkRequests?: number;
 }
 
@@ -116,8 +205,44 @@ export interface CompactBlockCdnOptions {
 export interface ZeroIndexerOptions {
     /** Ordered endpoints for Orchard transaction broadcast and status lookup. */
     urls: string[];
-    /** Positive per-endpoint timeout for send and GetTransaction, in milliseconds. Defaults to 30000. */
+    /**
+     * Positive per-endpoint timeout for send and GetTransaction, in milliseconds. Defaults to 30000.
+     * It also bounds transaction lookups that go straight to lightwalletd, so a server that never
+     * answers cannot hold a sync.
+     */
     sendTimeoutMs?: number;
+}
+
+/** Runtime Lightwalletd settings. Supply them again when restoring wallet bytes. */
+export interface LightwalletdOptions {
+    /** Ordered fallback gRPC-Web endpoints for the wallet's network.
+     * NU8 discovery requires a majority of configured operators, with a minimum
+     * of two on mainnet. A single operator is sufficient on testnet.
+     * Subdomains under the same provider domain count as one vote.
+     */
+    fallbackUrls?: string[];
+    /** Concurrent transparent address history requests. Defaults to 6 and accepts 1 through 6. */
+    transparentHistoryConcurrency?: number;
+    /** Defaults to inline. Background callers must schedule process_transparent_history_slice. */
+    transparentHistoryMode?: "inline" | "background";
+    /** Timeout for unary requests and for the first message of a stream, in milliseconds. Defaults to 10000. */
+    requestTimeoutMs?: number;
+    /** Timeout between messages in a block or transparent history stream, in milliseconds. Defaults to 30000. */
+    streamIdleTimeoutMs?: number;
+    /** Total timeout per streaming RPC, in milliseconds. Defaults to 600000. */
+    streamTotalTimeoutMs?: number;
+}
+
+export interface TransparentHistorySliceResult {
+    /** Drained means no work is eligible now. Busy means this instance already has a slice running. */
+    state: "drained" | "more" | "retry" | "cancelled" | "busy";
+    pending: boolean;
+    /** Includes progress made before a retry or cancellation. Persist it with the wallet snapshot. */
+    walletChanged: boolean;
+    /** Earliest known height at which work deferred by block height can start. */
+    nextEligibleHeight?: number;
+    /** Earliest known retry time, expressed as a delay in milliseconds. */
+    retryAfterMs?: number;
 }
 "#;
 
@@ -151,6 +276,51 @@ export interface TransferEstimate {
     marginalFeeZats: string;
     transactionCount: number;
     stepFeesZats: string[];
+    quoteId: string;
+}
+"#;
+
+#[cfg(feature = "bonsai")]
+#[cfg(not(all(feature = "native-sdk", not(target_arch = "wasm32"))))]
+#[wasm_bindgen(typescript_custom_section)]
+const BONSAI_TYPES: &str = r#"
+export interface BonsaiUtxo {
+    txid: string;
+    outputIndex: number;
+    valueZats: string;
+    minedHeight: number;
+    /** First valid spend block for coinbase outputs identified during discovery. */
+    maturityHeight?: number;
+}
+
+export interface BonsaiHistoryEntry {
+    txid: string;
+    minedHeight: number;
+    feeZats?: string;
+    received: BonsaiUtxo[];
+    spent: BonsaiUtxo[];
+}
+
+export interface BonsaiDiscoveredReceiver {
+    index: number;
+    address: string;
+    utxos: BonsaiUtxo[];
+    history: BonsaiHistoryEntry[];
+}
+
+export interface BonsaiDiscovery {
+    receivers: BonsaiDiscoveredReceiver[];
+    nextReceiverIndex: number | undefined;
+    height: number;
+    blockHash: string;
+}
+
+export type BonsaiStatus = "inactive" | "unknown" | "pq_unavailable" | "ready";
+
+export interface BonsaiTransferQuote {
+    amountZats: string;
+    feeZats: string;
+    quoteId: string;
 }
 "#;
 
@@ -158,9 +328,267 @@ export interface TransferEstimate {
 #[derive(Clone)]
 pub struct WebWallet {
     inner: MemoryWallet<Client>,
+    #[cfg(target_arch = "wasm32")]
+    sync_download: Rc<crate::wallet::SyncDownloadCache<zcash_client_memory::ChainStateRevision>>,
+    #[cfg(target_arch = "wasm32")]
+    applied_sync_journal: Rc<RefCell<VecDeque<AppliedSyncJournal>>>,
 }
 
 impl WebWallet {
+    #[cfg(feature = "bonsai")]
+    async fn bonsai_client(&self) -> Result<(CompactTxStreamerClient<Client>, u32), Error> {
+        Ok((self.inner.client.clone(), u32::from(self.inner.bonsai_status().await.height()?)))
+    }
+
+    #[cfg(feature = "bonsai")]
+    async fn bonsai_account_seed(&self, account_id: u32, phrase: &str, passphrase: &str) -> Result<(secrecy::SecretVec<u8>, zip32::AccountId), Error> {
+        use secrecy::ExposeSecret;
+        use zcash_client_backend::data_api::Account;
+
+        let seed = crate::bindgen::bonsai::mnemonic_seed(phrase, passphrase)?;
+        let db = self.inner.db.read().await;
+        let account = db.get_account(account_id.into())?.ok_or(Error::AccountNotFound(account_id))?;
+        let derivation = account
+            .source()
+            .key_derivation()
+            .ok_or_else(|| Error::Generic("Bonsai requires a software spending account".into()))?;
+        let hd_index = derivation.account_index();
+        let key = zcash_keys::keys::UnifiedSpendingKey::from_seed(&self.inner.network, seed.expose_secret(), hd_index)?;
+        let ufvk = key.to_unified_full_viewing_key().encode(&self.inner.network);
+        if account.ufvk().is_none_or(|stored_key| stored_key.encode(&self.inner.network) != ufvk) {
+            return Err(Error::Generic("Seed does not match the wallet account".into()));
+        }
+        Ok((seed, hd_index))
+    }
+
+    #[cfg(feature = "bonsai")]
+    async fn bonsai_fetch_utxos(
+        &self,
+        client: &mut CompactTxStreamerClient<Client>,
+        receiver: &crate::bindgen::bonsai::read_utxos::ReceiverAddress,
+        height: u32,
+    ) -> Result<Vec<crate::bindgen::bonsai::read_utxos::BonsaiUtxo>, Error> {
+        use crate::bindgen::bonsai::read_utxos;
+        use zcash_client_backend::proto::service::GetAddressUtxosArg;
+
+        let response = tokio_with_wasm::alias::time::timeout(
+            self.inner.chain_data_timeout(),
+            client.get_address_utxos(GetAddressUtxosArg {
+                addresses: vec![receiver.address.clone()],
+                start_height: 0,
+                max_entries: 0,
+            }),
+        )
+        .await
+        .map_err(|_| tonic::Status::deadline_exceeded("Bonsai UTXO request timed out"))??;
+        read_utxos::validate_replies(receiver, height, response.into_inner().address_utxos)
+    }
+
+    #[cfg(feature = "bonsai")]
+    async fn bonsai_block_hash(&self, client: &mut CompactTxStreamerClient<Client>, height: u32) -> Result<String, Error> {
+        use zcash_client_backend::proto::service::BlockId;
+
+        let block = tokio_with_wasm::alias::time::timeout(
+            self.inner.chain_data_timeout(),
+            client.get_block(BlockId {
+                height: height.into(),
+                hash: vec![],
+            }),
+        )
+        .await
+        .map_err(|_| tonic::Status::deadline_exceeded("Bonsai chain checkpoint request timed out"))??
+        .into_inner();
+        if block.height != u64::from(height) || block.hash.len() != 32 {
+            return Err(Error::Generic("Invalid Bonsai chain checkpoint".into()));
+        }
+        Ok(hex::encode(block.hash))
+    }
+
+    #[cfg(feature = "bonsai")]
+    async fn bonsai_spend_inputs(
+        &self,
+        client: &mut CompactTxStreamerClient<Client>,
+        receiver: &crate::bindgen::bonsai::read_utxos::ReceiverAddress,
+        height: u32,
+    ) -> Result<Vec<crate::bindgen::bonsai::read_utxos::BonsaiUtxo>, Error> {
+        use crate::bindgen::bonsai::read_utxos;
+        use zcash_client_backend::proto::service::TxFilter;
+        use zcash_primitives::transaction::Transaction;
+
+        let target = height + 1;
+        let min_confirmations = u32::from(self.inner.query_confirmations_policy().untrusted());
+        let coins: Vec<_> = self
+            .bonsai_fetch_utxos(client, receiver, height)
+            .await?
+            .into_iter()
+            .filter(|coin| target - coin.mined_height >= min_confirmations)
+            .collect();
+        let mut spendable = Vec::with_capacity(coins.len());
+        for coin in coins {
+            let raw = tokio_with_wasm::alias::time::timeout(
+                self.inner.chain_data_timeout(),
+                client.get_transaction(TxFilter {
+                    hash: coin.outpoint.hash().to_vec(),
+                    ..Default::default()
+                }),
+            )
+            .await
+            .map_err(|_| tonic::Status::deadline_exceeded("Bonsai funding transaction request timed out"))??
+            .into_inner();
+            let mut bytes = raw.data.as_slice();
+            let tx = Transaction::read_and_validate_v7(&mut bytes).map_err(|_| tonic::Status::data_loss("Invalid Bonsai funding transaction"))?;
+            if !bytes.is_empty() {
+                return Err(Error::FailedToCreateTransaction);
+            }
+            if read_utxos::spendable_prevout(&coin, receiver, &tx, raw.height, target)? {
+                spendable.push(coin);
+            }
+        }
+        let occupied = self.inner.db.read().await.occupied_pq_outpoints(target.into())?;
+        spendable.retain(|coin| !occupied.contains(&coin.outpoint));
+        Ok(spendable)
+    }
+
+    #[cfg(feature = "bonsai")]
+    async fn bonsai_source_address(&self, account_id: u32, receiver_index: u32) -> Result<String, Error> {
+        self.inner
+            .db
+            .read()
+            .await
+            .bonsai_receivers(account_id.into())?
+            .get(&receiver_index)
+            .cloned()
+            .ok_or_else(|| Error::Generic("Derive or discover the Bonsai receiver before quoting".into()))
+    }
+
+    #[cfg(feature = "bonsai")]
+    async fn bonsai_ironwood_anchor(
+        &self,
+        destination: &crate::bindgen::bonsai::spend::Destination,
+        height: u32,
+    ) -> Result<Option<zakura_bonsai_orchard::Anchor>, Error> {
+        use crate::bindgen::bonsai::spend::Destination;
+
+        if !matches!(destination, Destination::Ironwood(_)) {
+            return Ok(None);
+        }
+        let db = self.inner.db.read().await;
+        let anchor = db
+            .ironwood_output_anchor(height.into())?
+            .and_then(|bytes| zakura_bonsai_orchard::Anchor::from_bytes(bytes).into())
+            .ok_or_else(|| Error::Generic("Sync the Ironwood commitment tree before sending".into()))?;
+        Ok(Some(anchor))
+    }
+
+    #[cfg(feature = "bonsai")]
+    async fn bonsai_prepare_transfer(
+        &self,
+        account_id: u32,
+        source: &str,
+        recipient: &str,
+        value_zats: Option<u64>,
+        expiry_delta_blocks: Option<u32>,
+    ) -> Result<crate::bindgen::bonsai::spend::PreparedTransfer, Error> {
+        use crate::bindgen::bonsai::{read_utxos, spend};
+        use zcash_protocol::value::Zatoshis;
+
+        let amount = value_zats.map(Zatoshis::from_u64).transpose()?;
+        let payment_recipient = spend::PaymentRecipient::parse(self.inner.network, recipient, expiry_delta_blocks)?;
+        let (mut client, height) = self.bonsai_client().await?;
+        let block_hash = self.bonsai_block_hash(&mut client, height).await?;
+        let receiver = read_utxos::parse_receiver(self.inner.network, source)?;
+        let mut coins = self.bonsai_spend_inputs(&mut client, &receiver, height).await?;
+        let amounts = spend::select_payment_inputs(self.inner.network, &mut coins, height, &payment_recipient, amount)?;
+        if self.bonsai_block_hash(&mut client, height).await? != block_hash {
+            return Err(Error::BonsaiQuoteChanged);
+        }
+        let quote = spend::TransferQuote::new(account_id, source, recipient, amount, &coins, &amounts, expiry_delta_blocks);
+        Ok(spend::PreparedTransfer {
+            recipient: payment_recipient,
+            amounts,
+            quote,
+            receiver,
+            coins,
+            height,
+            block_hash,
+        })
+    }
+
+    #[cfg(feature = "bonsai")]
+    async fn bonsai_receiver_history(
+        &self,
+        client: &mut CompactTxStreamerClient<Client>,
+        receiver: &crate::bindgen::bonsai::read_utxos::ReceiverAddress,
+        start: u32,
+        end: u32,
+    ) -> Result<crate::bindgen::bonsai::read_utxos::ReceiverHistory, Error> {
+        use crate::bindgen::bonsai::read_utxos;
+        use zcash_client_backend::proto::service::{BlockId, BlockRange, TransparentAddressBlockFilter};
+        use zcash_primitives::transaction::Transaction;
+
+        let mut history = read_utxos::ReceiverHistory::default();
+        if start > end {
+            return Ok(history);
+        }
+        let block = |height: u32| BlockId {
+            height: height.into(),
+            hash: vec![],
+        };
+        let request = TransparentAddressBlockFilter {
+            address: receiver.address.clone(),
+            range: Some(BlockRange {
+                start: Some(block(start)),
+                end: Some(block(end)),
+                pool_types: vec![],
+            }),
+        };
+        let response = tokio_with_wasm::alias::time::timeout(self.inner.chain_data_timeout(), async {
+            let mut stream = client.get_taddress_transactions(request).await?.into_inner();
+            while let Some(raw) = stream.message().await? {
+                if !(u64::from(start)..=u64::from(end)).contains(&raw.height) {
+                    return Err(tonic::Status::data_loss("Bonsai transaction outside its requested range").into());
+                }
+                // Only V7 transactions can contain Bonsai receivers.
+                let mut bytes = raw.data.as_slice();
+                let tx = Transaction::read_and_validate_v7(&mut bytes).map_err(|_| tonic::Status::data_loss("Invalid Bonsai history transaction"))?;
+                if !bytes.is_empty() {
+                    return Err(tonic::Status::data_loss("Trailing bytes in Bonsai history transaction").into());
+                }
+                history.record(&tx, receiver, raw.height as u32)?;
+            }
+            Ok::<_, Error>(history)
+        })
+        .await
+        .map_err(|_| tonic::Status::deadline_exceeded("Bonsai history request timed out"))?;
+        response
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    async fn has_applied_sync_journal(&self, entry: &[u8]) -> Result<bool, Error> {
+        use zcash_protocol::consensus::BlockHeight;
+
+        if self.applied_sync_journal.borrow().is_empty() || entry.len() < 12 {
+            return Ok(false);
+        }
+        let db = self.inner.sync_db_read("check_applied_journal").await;
+        let revision = db.chain_state_revision();
+        let digest = sync_journal_digest(entry);
+        if !self
+            .applied_sync_journal
+            .borrow()
+            .iter()
+            .any(|(applied_revision, applied_digest)| applied_revision == &revision && *applied_digest == digest)
+        {
+            return Ok(false);
+        }
+        let start = BlockHeight::from_u32(u32::from_le_bytes(entry[..4].try_into().unwrap()));
+        let end = BlockHeight::from_u32(u32::from_le_bytes(entry[4..8].try_into().unwrap()));
+        Ok(!db
+            .suggest_scan_ranges()?
+            .iter()
+            .any(|pending| start < pending.block_range().end && pending.block_range().start < end))
+    }
+
     fn parse_zero_indexer_options(value: BindingValue) -> Result<(Vec<Client>, Duration), Error> {
         if crate::bindgen::value::is_absent(&value) {
             return Ok((vec![], DEFAULT_ZERO_INDEXER_SEND_TIMEOUT));
@@ -187,7 +615,90 @@ impl WebWallet {
             .send_timeout_ms
             .map(|value| Duration::from_millis(u64::from(value.get())))
             .unwrap_or(DEFAULT_ZERO_INDEXER_SEND_TIMEOUT);
-        Ok((urls.into_iter().map(crate::rpc::connect).collect::<Result<_, _>>()?, timeout))
+        #[cfg(all(feature = "native-sdk", not(target_arch = "wasm32")))]
+        return Ok((urls.into_iter().map(crate::rpc::connect).collect::<Result<_, _>>()?, timeout));
+        #[cfg(not(all(feature = "native-sdk", not(target_arch = "wasm32"))))]
+        {
+            let options = FetchOptions::default().timeout(ZERO_INDEXER_FETCH_TIMEOUT);
+            Ok((urls.into_iter().map(|url| Client::new_with_options(url, options.clone())).collect(), timeout))
+        }
+    }
+
+    fn parse_lightwalletd_options(
+        primary_url: &str,
+        value: BindingValue,
+    ) -> Result<(Client, Vec<Client>, Duration, Duration, usize, TransparentHistoryMode, Vec<Vec<usize>>), Error> {
+        let options: LightwalletdOptions = if crate::bindgen::value::is_absent(&value) {
+            LightwalletdOptions::default()
+        } else {
+            #[cfg(not(all(feature = "native-sdk", not(target_arch = "wasm32"))))]
+            for key in js_sys::Reflect::own_keys(&value).map_err(Error::Js)? {
+                if !matches!(
+                    key.as_string().as_deref(),
+                    Some(
+                        "fallbackUrls"
+                            | "requestTimeoutMs"
+                            | "streamIdleTimeoutMs"
+                            | "streamTotalTimeoutMs"
+                            | "transparentHistoryConcurrency"
+                            | "transparentHistoryMode"
+                    )
+                ) {
+                    return Err(Error::Generic("Lightwalletd options contain an unsupported key".into()));
+                }
+            }
+            crate::bindgen::value::from_value(value)?
+        };
+        let parse_timeout = |name, timeout_ms: Option<NonZeroU32>, default| -> Result<Duration, Error> {
+            if let Some(timeout_ms) = timeout_ms {
+                // Browser timers use signed 32-bit milliseconds.
+                i32::try_from(timeout_ms.get()).map_err(|_| Error::Generic(format!("Lightwalletd {name} must fit in a signed 32-bit integer")))?;
+                Ok(Duration::from_millis(timeout_ms.get().into()))
+            } else {
+                Ok(default)
+            }
+        };
+        let request_timeout = parse_timeout("requestTimeoutMs", options.request_timeout_ms, DEFAULT_LIGHTWALLETD_REQUEST_TIMEOUT)?;
+        let stream_idle_timeout = parse_timeout("streamIdleTimeoutMs", options.stream_idle_timeout_ms, DEFAULT_BLOCK_STREAM_IDLE_TIMEOUT)?;
+        let stream_total_timeout = parse_timeout(
+            "streamTotalTimeoutMs",
+            options.stream_total_timeout_ms,
+            DEFAULT_LIGHTWALLETD_STREAM_TOTAL_TIMEOUT,
+        )?;
+        let primary_url = primary_url.trim().trim_end_matches('/');
+        let mut urls = vec![primary_url.to_owned()];
+        for url in &options.fallback_urls {
+            let url = url.trim().trim_end_matches('/');
+            if url.is_empty() {
+                return Err(Error::Generic("Lightwalletd fallback URL must not be empty".into()));
+            }
+            if !urls.iter().any(|existing| existing == url) {
+                urls.push(url.to_owned());
+            }
+        }
+        #[cfg(all(feature = "native-sdk", not(target_arch = "wasm32")))]
+        let make_client = crate::rpc::connect;
+        #[cfg(all(feature = "native-sdk", not(target_arch = "wasm32")))]
+        let _ = stream_total_timeout;
+        #[cfg(not(all(feature = "native-sdk", not(target_arch = "wasm32"))))]
+        let make_client = |url| -> Result<Client, Error> {
+            Ok(Client::new_with_options(url, FetchOptions::default().timeout(request_timeout))
+                .with_lightwalletd_stream_timeouts(request_timeout, stream_total_timeout))
+        };
+        let nu8_rpc_groups = crate::wallet::group_lightwalletd_endpoints(&urls);
+        let mut urls = urls.into_iter();
+        let primary = make_client(urls.next().expect("primary URL"))?;
+        Ok((
+            primary,
+            urls.map(make_client).collect::<Result<_, _>>()?,
+            request_timeout,
+            stream_idle_timeout,
+            options
+                .transparent_history_concurrency
+                .unwrap_or(crate::wallet::DEFAULT_TRANSPARENT_HISTORY_CONCURRENCY),
+            options.transparent_history_mode,
+            nu8_rpc_groups,
+        ))
     }
 
     #[cfg(feature = "voting")]
@@ -255,6 +766,7 @@ macro_rules! impl_web_wallet {
                 $(#[$binding(unchecked_optional_param_type = "ConfirmationsPolicy | null")])? confirmations_policy: BindingValue,
                 $(#[$binding(unchecked_optional_param_type = "CompactBlockCdnOptions | null")])? compact_block_cdn: BindingValue,
                 $(#[$binding(unchecked_optional_param_type = "ZeroIndexerOptions | null")])? zero_indexer_options: BindingValue,
+                $(#[$binding(unchecked_optional_param_type = "LightwalletdOptions | null")])? lightwalletd_options: BindingValue,
             ) -> Result<WebWallet, Error> {
                 let network = Network::from_str(network)?;
                 let confirmations_policy = if crate::bindgen::value::is_absent(&confirmations_policy) {
@@ -270,7 +782,8 @@ macro_rules! impl_web_wallet {
                     let options: ConfirmationsPolicyOptions = crate::bindgen::value::from_value(confirmations_policy)?;
                     options.try_into()?
                 };
-                let client = crate::rpc::connect(lightwalletd_url.to_string())?;
+                let (client, fallback_clients, request_timeout, stream_idle_timeout, transparent_history_concurrency, transparent_history_mode, nu8_rpc_groups) =
+                    Self::parse_lightwalletd_options(lightwalletd_url, lightwalletd_options)?;
                 let compact_block_cdn = if crate::bindgen::value::is_absent(&compact_block_cdn) {
                     None
                 } else {
@@ -286,16 +799,24 @@ macro_rules! impl_web_wallet {
                     None => MemoryWalletDb::new(network, PRUNING_DEPTH),
                 };
 
+                let mut inner = Wallet::new_with_runtime_config(
+                    db,
+                    client,
+                    zero_indexer_clients,
+                    network,
+                    confirmations_policy,
+                    compact_block_cdn,
+                    zero_indexer_send_timeout,
+                )?;
+                inner.set_lightwalletd_options(fallback_clients, request_timeout, stream_idle_timeout, nu8_rpc_groups);
+                inner.set_transparent_history_concurrency(transparent_history_concurrency)?;
+                inner.set_transparent_history_mode(transparent_history_mode);
                 Ok(Self {
-                    inner: Wallet::new_with_runtime_config(
-                        db,
-                        client,
-                        zero_indexer_clients,
-                        network,
-                        confirmations_policy,
-                        compact_block_cdn,
-                        zero_indexer_send_timeout,
-                    )?,
+                    inner,
+                    #[cfg(target_arch = "wasm32")]
+                    sync_download: Rc::default(),
+                    #[cfg(target_arch = "wasm32")]
+                    applied_sync_journal: Rc::default(),
                 })
             }
 
@@ -343,6 +864,71 @@ macro_rules! impl_web_wallet {
                     .create_account_ufvk_external(account_name, ufvk, birthday_height, key_source.as_deref())
                     .await
                     .map(|id| *id)
+            }
+
+            /// Reports the transactions whose enhancement has not completed, so that a caller can tell the
+            /// user that some transaction data still needs refreshing instead of showing a stale history.
+            ///
+            /// The list is derived from the wallet's persistent request queue, so it survives a snapshot
+            /// restore; the per-transaction failure details are remembered only for this instance.
+            ///
+            /// # Returns
+            ///
+            /// `{ deferredEnhancements: [{ txid, kind?, attempts }] }`, where `txid` is canonical
+            /// (byte-reversed) hexadecimal and `kind` is `"fetch"` when the transaction could not be
+            /// downloaded or `"decode"` when its bytes were unusable.
+            ///
+            /// A failure while writing the wallet is reported by the sync itself, not here, because the
+            /// wallet may hold a partial update that a caller must not build on.
+            ///
+            /// `transparentHistoryIncomplete` is set while the wallet knows of transparent address history
+            /// it has not read yet, so an output on one of those addresses may already have been spent.
+            /// It does not mean transparent payments are unavailable: a build is only refused when it
+            /// would draw on one of the addresses still being read, and it succeeds again once that
+            /// history is read.
+            ///
+            /// That refusal is thrown as an `Error` whose `name` is `"TransparentHistoryIncomplete"`; the
+            /// message carries the reason. Only errors a caller is expected to handle carry a name this
+            /// way (`"TransparentHistoryIncomplete"`, `"TransactionNotFound"` with a `txId` property, and
+            /// `"TransactionSubmissionUnknown"`); everything else arrives as a plain `Error` whose message
+            /// describes what went wrong.
+            ///
+            /// A transaction that keeps failing is retried less often as `attempts` grows, so a stuck
+            /// request cannot cost an attempt on every sync; it is never dropped, and
+            /// `enhance_transaction` retries it immediately on request.
+            pub async fn get_sync_diagnostics(&self) -> Result<BindingValue, Error> {
+                let diagnostics = self.inner.sync_diagnostics().await?;
+                crate::bindgen::value::to_value(&diagnostics).map_err(|error| Error::Generic(format!("Unable to serialize sync diagnostics: {error}")))
+            }
+
+            /// Processes due transparent address history when background mode is enabled.
+            ///
+            /// A positive budget limits when new address queries may start. Active streams can finish
+            /// after the budget expires. Aborting drops active work and preserves cursors for unfinished
+            /// ranges. Callers persist completed work by saving the wallet snapshot.
+            #[cfg(target_arch = "wasm32")]
+            pub async fn process_transparent_history_slice(&self, budget_ms: u32, signal: &web_sys::AbortSignal) -> Result<JsTransparentHistorySliceResult, Error> {
+                use wasm_bindgen::JsCast;
+
+                let result = self
+                    .inner
+                    .process_transparent_history_slice(Duration::from_millis(budget_ms.into()), signal)
+                    .await?;
+                Ok(crate::bindgen::value::to_value(&result)?.unchecked_into())
+            }
+
+            /// Attempts to enhance the given transaction immediately, and reports any failure to the
+            /// caller.
+            ///
+            /// Ordinary syncing retries a queued request by itself; this is for a user who knows about a
+            /// transaction (for example from an exchange) that the wallet has not picked up yet.
+            ///
+            /// # Arguments
+            ///
+            /// * `txid` - The transaction id in canonical (byte-reversed) hexadecimal.
+            pub async fn enhance_transaction(&self, txid: String) -> Result<(), Error> {
+                let txid = TxId::from_hex(&txid).map_err(|_| Error::InvalidTransactionId(txid.clone()))?;
+                self.inner.enhance_transaction(txid).await
             }
 
             pub async fn sync(&self) -> Result<(), Error> {
@@ -395,6 +981,8 @@ macro_rules! impl_web_wallet {
                 Ok(processed_batch)
             }
 
+            /// Return balances tracked by wallet sync. Bonsai outputs are queried separately
+            /// and are excluded from the unshielded balance and account total.
             pub async fn get_wallet_summary(&self) -> Result<Option<WalletSummary>, Error> {
                 let Some((summary, shieldable_balances)) = self.inner.get_wallet_summary_with_shieldable_balances().await? else {
                     return Ok(None);
@@ -474,6 +1062,20 @@ macro_rules! impl_web_wallet {
                 self.inner.ironwood_activation_height()
             }
 
+            /// Scans the pending blocks within the requested range and commits the results together.
+            ///
+            /// The range is half-open and is clamped to the wallet birthday and known chain tip.
+            /// The wallet needs an account and a known chain tip. An already scanned or empty range
+            /// requires no sync. If the call fails, the wallet keeps its prior scan results.
+            pub async fn rescan_range(&self, start_height: u32, end_height: u32) -> Result<(), Error> {
+                self.inner
+                    .rescan_range(
+                        zcash_protocol::consensus::BlockHeight::from_u32(start_height),
+                        zcash_protocol::consensus::BlockHeight::from_u32(end_height),
+                    )
+                    .await
+            }
+
             /// Find the block height closest to a given Unix timestamp
             ///
             /// Uses binary search to efficiently locate the block height corresponding
@@ -508,9 +1110,23 @@ macro_rules! impl_web_wallet {
                 if let Err(error) = self.inner.process_pending_transaction_requests().await {
                     tracing::warn!("Unable to enhance transaction history: {error}");
                 }
-                let db = self.inner.db.read().await;
-                let entries = db.get_transaction_history(AccountId::from(account_id));
-                crate::bindgen::value::to_value(&entries).map_err(Error::from)
+                let db = self.inner.sync_db_read("read_transaction_history").await;
+                let account = AccountId::from(account_id);
+                let rows = db.get_transaction_history(account).into_iter().map(|mut entry| {
+                    let mut funding_source = None;
+                    if entry.kind == "send"
+                        && let Ok(bytes) = entry.txid.as_slice().try_into()
+                        && let Some((source, amount)) = native_pq_payment(&db, account, TxId::from_bytes(bytes))
+                    {
+                        entry.amount_zatoshis = amount;
+                        funding_source = Some(source);
+                    }
+                    HistoryRow { entry, funding_source }
+                });
+                #[cfg(all(feature = "native-sdk", not(target_arch = "wasm32")))]
+                return crate::bindgen::value::to_value(&rows.collect::<Vec<_>>()).map_err(Error::from);
+                #[cfg(not(all(feature = "native-sdk", not(target_arch = "wasm32"))))]
+                serde::Serializer::collect_seq(&serde_wasm_bindgen::Serializer::new().serialize_maps_as_objects(true), rows).map_err(Error::from)
             }
 
             /// Journal-aware sync: download + scan one batch, return journal data for persistence.
@@ -537,6 +1153,40 @@ macro_rules! impl_web_wallet {
                 }
 
                 Ok(result.map(|v| v.into_boxed_slice()))
+            }
+
+            #[cfg(target_arch = "wasm32")]
+            pub async fn prepare_sync_batch_interruptible(
+                &self,
+                batch_size: Option<u32>,
+                refresh: bool,
+                signal: &web_sys::AbortSignal,
+            ) -> Result<InterruptibleSyncBatchResult, Error> {
+                use crate::wallet::PreparedSyncBatch;
+                use wasm_bindgen::JsCast;
+
+                let result = self
+                    .inner
+                    .prepare_sync_batch_interruptible(batch_size, refresh, signal, &self.sync_download)
+                    .await?;
+                let value = match result {
+                    PreparedSyncBatch::Complete => BindingValue::UNDEFINED,
+                    PreparedSyncBatch::Scanned { .. } => unreachable!("A journal batch returns its journal"),
+                    PreparedSyncBatch::Interrupted => BindingValue::from_str("interrupted"),
+                    PreparedSyncBatch::RefreshInterrupted => BindingValue::from_str("refresh-interrupted"),
+                    PreparedSyncBatch::CheckpointRequired => BindingValue::from_str("checkpoint-required"),
+                    PreparedSyncBatch::Rewound => BindingValue::from_str("rewound"),
+                    PreparedSyncBatch::Journal(entry) => {
+                        let revision = self.inner.sync_db_read("read_applied_journal_revision").await.chain_state_revision();
+                        let mut applied = self.applied_sync_journal.borrow_mut();
+                        if applied.len() == 32 {
+                            applied.pop_front();
+                        }
+                        applied.push_back((revision, sync_journal_digest(&entry)));
+                        js_sys::Uint8Array::from(entry.as_slice()).into()
+                    }
+                };
+                Ok(value.unchecked_into())
             }
 
             /// Benchmark helper: download a block range over gRPC-web without scanning.
@@ -603,7 +1253,14 @@ macro_rules! impl_web_wallet {
                 let start_time = crate::clock::now_ms();
                 tracing::info!("Replaying {} journal entries...", entries.len());
 
+                #[cfg(not(target_arch = "wasm32"))]
                 self.inner.replay_journal_entries(entries).await?;
+                #[cfg(target_arch = "wasm32")]
+                for entry in entries {
+                    if !self.has_applied_sync_journal(&entry).await? {
+                        self.inner.scan_journal_entry(&entry).await?;
+                    }
+                }
 
                 let elapsed_seconds = (crate::clock::now_ms() - start_time) / 1000.0;
                 tracing::info!("⏱️ Journal replay completed in {:.2}s", elapsed_seconds);
@@ -708,6 +1365,274 @@ macro_rules! impl_web_wallet {
                 }
             }
 
+            /// Read the current chain and PQ service readiness without account credentials.
+            #[cfg(feature = "bonsai")]
+            $(#[$binding(unchecked_return_type = "BonsaiStatus")])?
+            pub async fn bonsai_status(&self) -> BindingValue {
+                use crate::wallet::BonsaiStatus;
+
+                let status = match self.inner.bonsai_status().await {
+                    BonsaiStatus::Inactive => "inactive",
+                    BonsaiStatus::Unknown => "unknown",
+                    BonsaiStatus::PqUnavailable => "pq_unavailable",
+                    BonsaiStatus::Ready(_) => "ready",
+                };
+                status.into()
+            }
+
+            /// Derive and record a Bonsai receiver for a software account on an activated NU8 network.
+            #[cfg(feature = "bonsai")]
+            pub async fn bonsai_receive_address(&self, account_id: u32, phrase: &str, passphrase: &str, receiver_index: u32) -> Result<String, Error> {
+                use crate::bindgen::bonsai;
+
+                let (_, height) = self.bonsai_client().await?;
+                let (seed, hd_index) = self.bonsai_account_seed(account_id, phrase, passphrase).await?;
+                let address = bonsai::receive_address(self.inner.network, &seed, hd_index, receiver_index, height)?;
+                self.inner
+                    .db
+                    .write()
+                    .await
+                    .put_bonsai_receivers(account_id.into(), [(receiver_index, address.clone())].into())?;
+                Ok(address)
+            }
+
+            /// Read confirmed Bonsai UTXOs for the supplied receiver from the configured network.
+            #[cfg(feature = "bonsai")]
+            $(#[$binding(unchecked_return_type = "BonsaiUtxo[]")])?
+            pub async fn bonsai_get_utxos(&self, address: &str) -> Result<BindingValue, Error> {
+                use crate::bindgen::bonsai::read_utxos;
+
+                let receiver = read_utxos::parse_receiver(self.inner.network, address)?;
+                let (mut client, height) = self.bonsai_client().await?;
+                let utxos = self.bonsai_fetch_utxos(&mut client, &receiver, height).await?;
+                Ok(crate::bindgen::value::to_value(&utxos)?)
+            }
+
+            /// Recover Bonsai history and unspent outputs as of a single indexed block.
+            /// Resume with the previous page's next receiver index, height and block hash.
+            /// On `BonsaiDiscoveryReorg`, discard the earlier pages and restart from index zero.
+            #[cfg(feature = "bonsai")]
+            #[allow(clippy::too_many_arguments)]
+            $(#[$binding(unchecked_return_type = "BonsaiDiscovery")])?
+            pub async fn bonsai_discover_account(
+                &self,
+                account_id: u32,
+                phrase: &str,
+                passphrase: &str,
+                start_index: u32,
+                limit: u32,
+                checkpoint_height: Option<u32>,
+                checkpoint_hash: Option<String>,
+            ) -> Result<BindingValue, Error> {
+                use crate::bindgen::bonsai::{self, read_utxos};
+                use std::collections::BTreeMap;
+
+                if !(1..=16).contains(&limit) {
+                    return Err(Error::Generic("Bonsai discovery limit must be between 1 and 16".into()));
+                }
+                let (mut client, tip) = self.bonsai_client().await?;
+                let (height, block_hash) = match (start_index, checkpoint_height, checkpoint_hash) {
+                    (0, None, None) => (tip, self.bonsai_block_hash(&mut client, tip).await?),
+                    (1.., Some(height), Some(hash)) => {
+                        if height == 0 || height > tip || self.bonsai_block_hash(&mut client, height).await? != hash {
+                            return Err(Error::BonsaiDiscoveryReorg);
+                        }
+                        (height, hash)
+                    }
+                    _ => return Err(Error::Generic("Bonsai discovery requires the previous page's checkpoint to resume".into())),
+                };
+                let (seed, hd_index) = self.bonsai_account_seed(account_id, phrase, passphrase).await?;
+                let account = AccountId::from(account_id);
+                let (birthday, stored) = {
+                    let db = self.inner.db.read().await;
+                    (u32::from(db.get_account_birthday(account)?), db.bonsai_receivers(account)?.clone())
+                };
+                if start_index > 0 && !stored.contains_key(&(start_index - 1)) {
+                    return Err(Error::Generic("Resume Bonsai discovery from a previously checked receiver".into()));
+                }
+                let min_confirmations = match self.inner.network {
+                    Network::MainNetwork => 100, // ZIP 333 recovery settlement depth.
+                    Network::TestNetwork => u32::from(self.inner.query_confirmations_policy().untrusted()),
+                };
+                let settled_height = (height + 1).saturating_sub(min_confirmations);
+                if let Some(previous) = start_index.checked_sub(1).and_then(|index| stored.get(&index)) {
+                    let receiver = read_utxos::parse_receiver(self.inner.network, previous)?;
+                    let history = self.bonsai_receiver_history(&mut client, &receiver, birthday, settled_height).await?;
+                    if !history.was_paid(settled_height) {
+                        return Err(Error::BonsaiDiscoveryReorg);
+                    }
+                }
+                let mut provisioned = BTreeMap::new();
+                let mut receivers = Vec::new();
+                let mut next_receiver_index = None;
+                for index in start_index..start_index.saturating_add(limit) {
+                    let address = match stored.get(&index) {
+                        Some(address) => address.clone(),
+                        None => bonsai::receive_address(self.inner.network, &seed, hd_index, index, height)?,
+                    };
+                    let receiver = read_utxos::parse_receiver(self.inner.network, &address)?;
+                    let history = self.bonsai_receiver_history(&mut client, &receiver, birthday, height).await?;
+                    let (discovered, was_paid) = history.into_receiver(index, address.clone(), settled_height)?;
+                    provisioned.insert(index, address);
+                    receivers.push(discovered);
+                    next_receiver_index = was_paid.then(|| index + 1);
+                    if !was_paid {
+                        break;
+                    }
+                }
+                if self.bonsai_block_hash(&mut client, height).await? != block_hash {
+                    return Err(Error::BonsaiDiscoveryReorg);
+                }
+                self.inner.db.write().await.put_bonsai_receivers(account, provisioned)?;
+                Ok(crate::bindgen::value::to_value(&read_utxos::Discovery {
+                    receivers,
+                    next_receiver_index,
+                    height,
+                    block_hash,
+                })?)
+            }
+
+            /// Quote a fixed payment or Max from a receiver already derived or discovered for this account.
+            /// `account_id` and `receiver_index` select the source. Pass the destination as `recipient` for both fixed payments and Max.
+            /// Omit the amount for Max. Insufficient funds raise `InsufficientTransferFunds`.
+            #[cfg(feature = "bonsai")]
+            $(#[$binding(unchecked_return_type = "BonsaiTransferQuote")])?
+            pub async fn bonsai_estimate_transfer(
+                &self,
+                account_id: u32,
+                receiver_index: u32,
+                recipient: &str,
+                value_zats: Option<u64>,
+                expiry_delta_blocks: Option<u32>,
+            ) -> Result<BindingValue, Error> {
+                let source = self.bonsai_source_address(account_id, receiver_index).await?;
+                let prepared = self
+                    .bonsai_prepare_transfer(account_id, &source, recipient, value_zats, expiry_delta_blocks)
+                    .await?;
+                self.bonsai_ironwood_anchor(&prepared.recipient.destination, prepared.height).await?;
+                Ok(crate::bindgen::value::to_value(&prepared.quote)?)
+            }
+
+            /// Spend the confirmed funds of one Bonsai receiver using an approved Max quote.
+            #[cfg(feature = "bonsai")]
+            #[allow(clippy::too_many_arguments)]
+            $(#[$binding(unchecked_return_type = "TransferResult")])?
+            pub async fn bonsai_send_all(
+                &self,
+                account_id: u32,
+                phrase: &str,
+                passphrase: &str,
+                receiver_index: u32,
+                recipient: &str,
+                approved_quote_id: &str,
+                expiry_delta_blocks: Option<u32>,
+            ) -> Result<BindingValue, Error> {
+                self.bonsai_transfer(
+                    account_id,
+                    phrase,
+                    passphrase,
+                    receiver_index,
+                    recipient,
+                    approved_quote_id,
+                    None,
+                    expiry_delta_blocks,
+                )
+                .await
+            }
+
+            /// Pay from one Bonsai receiver after verifying the approved quote. Omit the amount for Max.
+            /// Throws `BonsaiQuoteChanged` before submission when the quote can no longer be honored.
+            #[cfg(feature = "bonsai")]
+            #[allow(clippy::too_many_arguments)]
+            $(#[$binding(unchecked_return_type = "TransferResult")])?
+            pub async fn bonsai_transfer(
+                &self,
+                account_id: u32,
+                phrase: &str,
+                passphrase: &str,
+                receiver_index: u32,
+                recipient: &str,
+                approved_quote_id: &str,
+                value_zats: Option<u64>,
+                expiry_delta_blocks: Option<u32>,
+            ) -> Result<BindingValue, Error> {
+                use crate::bindgen::bonsai::spend;
+                use zcash_client_backend::{
+                    data_api::{SentTransaction, SentTransactionOutput},
+                    wallet::Recipient,
+                };
+
+                let recipient_address = ZcashAddress::try_from_encoded(recipient)?;
+                let source = self.bonsai_source_address(account_id, receiver_index).await?;
+                let (seed, hd_index) = self.bonsai_account_seed(account_id, phrase, passphrase).await?;
+                let prepared = self
+                    .bonsai_prepare_transfer(account_id, &source, recipient, value_zats, expiry_delta_blocks)
+                    .await
+                    .map_err(bonsai_requote_if_insufficient)?;
+                prepared.quote.require_approval(approved_quote_id)?;
+                let expiry_time = prepared.recipient.expiry_time;
+                let anchor = self.bonsai_ironwood_anchor(&prepared.recipient.destination, prepared.height).await?;
+                let payment = spend::prepare_payment(
+                    self.inner.network,
+                    &seed,
+                    hd_index,
+                    receiver_index,
+                    &prepared.receiver,
+                    &prepared.coins,
+                    prepared.height,
+                    prepared.recipient,
+                    anchor,
+                    prepared.amounts,
+                )?
+                .sign()?;
+                let refreshed = self
+                    .bonsai_prepare_transfer(account_id, &source, recipient, value_zats, expiry_delta_blocks)
+                    .await
+                    .map_err(bonsai_requote_if_insufficient)?;
+                refreshed.quote.require_approval(approved_quote_id)?;
+                if refreshed.height < prepared.height {
+                    return Err(Error::BonsaiQuoteChanged);
+                }
+                let checkpoint = if refreshed.height == prepared.height {
+                    refreshed.block_hash
+                } else {
+                    self.bonsai_block_hash(&mut self.inner.client.clone(), prepared.height).await?
+                };
+                if checkpoint != prepared.block_hash {
+                    return Err(Error::BonsaiQuoteChanged);
+                }
+                let target = refreshed.height + 1;
+                if payment.tx.expiry_height() < target.into() {
+                    return Err(Error::BonsaiQuoteChanged);
+                }
+                let inputs = prepared.coins.into_iter().map(|coin| coin.outpoint).collect();
+                let outputs = [SentTransactionOutput::from_parts(
+                    payment.output_index,
+                    Recipient::External {
+                        recipient_address,
+                        output_pool: payment.output_pool,
+                    },
+                    payment.value,
+                    None,
+                )];
+                {
+                    let mut db = self.inner.db.write().await;
+                    db.ensure_pq_inputs_available(&inputs, target.into()).map_err(bonsai_input_error)?;
+                    spend::check_expiry_time(expiry_time)?;
+                    db.store_transactions_to_be_sent(&[SentTransaction::new(
+                        &payment.tx,
+                        time::OffsetDateTime::now_utc(),
+                        target.into(),
+                        account_id.into(),
+                        &outputs,
+                        payment.fee,
+                        &[],
+                    )])?;
+                }
+                let result = self.inner.send_authorized_transactions(&NonEmpty::new(payment.tx.txid())).await?;
+                Ok(crate::bindgen::value::to_value(&result)?)
+            }
+
             /// List the user-facing shielded receiving addresses generated for an account.
             ///
             /// The wallet database also stores Unified Addresses used to discover transparent
@@ -720,22 +1645,25 @@ macro_rules! impl_web_wallet {
                 use zcash_keys::keys::UnifiedAddressRequest;
 
                 let account_ref = AccountId::from(account_id);
-                let db = self.inner.db.read().await;
-                let account = db.get_account(account_ref)?.ok_or(Error::AccountNotFound(account_id))?;
+                let (account, address_infos) = {
+                    let db = self.inner.db.read().await;
+                    let account = db.get_account(account_ref)?.ok_or(Error::AccountNotFound(account_id))?;
+                    (account, db.list_addresses(account_ref)?)
+                };
                 let (default_address, _) = account.uivk().default_address(UnifiedAddressRequest::AllAvailableKeys)?;
 
                 let mut seen = HashSet::new();
-                let addresses = db
-                    .list_addresses(account_ref)?
-                    .into_iter()
-                    .filter_map(|info| match info.address() {
-                        Address::Unified(address) if is_user_facing_shielded_address(address, &default_address) => {
-                            let result = crate::bindgen::mnemonic::unified_addresses_from_full(address, &self.inner.network, None);
-                            seen.insert(result.unified.clone()).then_some(result)
+                let mut addresses = Vec::new();
+                for info in address_infos {
+                    if let Address::Unified(address) = info.address()
+                        && is_user_facing_shielded_address(address, &default_address)
+                    {
+                        let result = crate::bindgen::mnemonic::unified_addresses_from_full(address, &self.inner.network, None)?;
+                        if seen.insert(result.unified.clone()) {
+                            addresses.push(result);
                         }
-                        _ => None,
-                    })
-                    .collect::<Vec<_>>();
+                    }
+                }
 
                 Ok(crate::bindgen::value::to_value(&addresses)?)
             }
@@ -757,6 +1685,8 @@ macro_rules! impl_web_wallet {
                 self.sign_prove_and_send_pczt(pczt, usk, seed_fp, sapling_proof_gen_key).await
             }
 
+            /// Use the marginal fee from the estimate and the total fee approved by the user, in zatoshis.
+            /// Throws `TransferFeeChanged` if the new proposal requires a different total fee.
             #[allow(clippy::too_many_arguments)]
             $(#[$binding(unchecked_return_type = "TransferResult")])?
             pub async fn oneclick_transfer(
@@ -767,8 +1697,10 @@ macro_rules! impl_web_wallet {
                 usk: super::UnifiedSpendingKey,
                 $(#[$binding(unchecked_param_type = "\"shielded\" | \"transparent\"")])? funding_source: String,
                 memo: Option<Vec<u8>>,
-                marginal_fee_zats: Option<u64>,
+                marginal_fee_zats: u64,
+                approved_fee_zats: u64,
                 expiry_delta_blocks: Option<u32>,
+                approved_quote_id: Option<String>,
             ) -> Result<BindingValue, Error> {
                 let account_id = AccountId::from(account_id);
                 let funding_source = funding_source.parse::<TransferFundingSource>()?;
@@ -782,7 +1714,9 @@ macro_rules! impl_web_wallet {
                         funding_source,
                         memo,
                         marginal_fee_zats,
+                        approved_fee_zats,
                         expiry_delta_blocks,
+                        approved_quote_id,
                     )
                     .await;
                 let result = if funding_source == TransferFundingSource::Shielded {
@@ -859,7 +1793,7 @@ macro_rules! impl_web_wallet {
                 self.inner.pczt_shield_dynamic_fee(account_id.into(), marginal_fee_zats).await.map(Into::into)
             }
 
-            /// Create a V6 PCZT that sweeps spendable Orchard funds to this account's Ironwood pool.
+            #[cfg(all(feature = "native-sdk", not(target_arch = "wasm32")))]
             pub async fn pczt_orchard_migration_create(
                 &self,
                 account_id: u32,
@@ -876,6 +1810,7 @@ macro_rules! impl_web_wallet {
             }
 
             #[allow(clippy::too_many_arguments)]
+            #[cfg(all(feature = "native-sdk", not(target_arch = "wasm32")))]
             pub async fn oneclick_pczt_orchard_migration(
                 &self,
                 account_id: u32,
@@ -896,6 +1831,7 @@ macro_rules! impl_web_wallet {
                 self.sign_prove_and_send_pczt(pczt, usk, seed_fp, sapling_proof_gen_key).await
             }
 
+            #[cfg(all(feature = "native-sdk", not(target_arch = "wasm32")))]
             pub async fn estimate_orchard_migration_fee(
                 &self,
                 account_id: u32,
@@ -909,13 +1845,6 @@ macro_rules! impl_web_wallet {
                     .await
             }
 
-            /// Prove and broadcast an externally signed PCZT (hardware wallet flow).
-            ///
-            /// Hardware-wallet accounts never hold Sapling notes (Keystone supports
-            /// transparent + Orchard only), so no Sapling proof generation key is needed.
-            ///
-            /// # Returns
-            /// Transaction ID string on success
             /// Prove an externally signed PCZT **without sending it**.
             ///
             /// Hardware-wallet and vault accounts never hold Sapling notes, so no Sapling proof generation key
@@ -950,7 +1879,7 @@ macro_rules! impl_web_wallet {
                 // `TxId`'s canonical hex is byte-reversed relative to its internal bytes, which is the order
                 // explorers and node RPCs use. Parsing with `from_bytes` here would silently look up a
                 // different transaction.
-                let txid = TxId::from_hex(txid.trim()).ok_or(Error::TxIdParse)?;
+                let txid = TxId::from_hex(txid.trim()).map_err(|_| Error::TxIdParse)?;
                 Ok(self.inner.stored_transaction_bytes(txid).await?)
             }
 
@@ -985,6 +1914,13 @@ macro_rules! impl_web_wallet {
                 Ok(crate::bindgen::value::to_value(&detailed)?)
             }
 
+            /// Prove and broadcast an externally signed PCZT (hardware wallet flow).
+            ///
+            /// Hardware-wallet accounts never hold Sapling notes (Keystone supports
+            /// transparent + Orchard only), so no Sapling proof generation key is needed.
+            ///
+            /// # Returns
+            /// Transaction ID string on success
             pub async fn pczt_prove_and_send(&self, pczt: WasmPczt) -> Result<String, Error> {
                 self.inner.pczt_prove_and_send(pczt.into(), None).await
             }
@@ -1239,11 +2175,7 @@ macro_rules! impl_web_wallet {
             }
 
             pub async fn get_latest_block(&self) -> Result<u64, Error> {
-                self.inner.client.clone()
-                    .get_latest_block(ChainSpec {})
-                    .await
-                    .map(|response| response.into_inner().height)
-                    .map_err(Error::from)
+                self.inner.get_latest_block_height().await
             }
         }
     };

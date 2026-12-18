@@ -80,7 +80,9 @@ pub(super) enum WalletCall {
         usk: SpendingKey,
         funding_source: String,
         memo: Option<Vec<u8>>,
-        marginal_fee_zats: Option<u64>,
+        marginal_fee_zats: u64,
+        approved_fee_zats: u64,
+        approved_quote_id: Option<String>,
         expiry_delta_blocks: Option<u32>,
     },
     OneclickPcztTransparentTransfer {
@@ -385,7 +387,9 @@ impl WalletCall {
                 funding_source,
                 memo,
                 marginal_fee_zats,
+                approved_fee_zats,
                 expiry_delta_blocks,
+                approved_quote_id,
             } => encode(
                 wallet
                     .oneclick_transfer(
@@ -396,7 +400,9 @@ impl WalletCall {
                         funding_source,
                         memo,
                         marginal_fee_zats,
+                        approved_fee_zats,
                         expiry_delta_blocks,
+                        approved_quote_id,
                     )
                     .await?,
             ),

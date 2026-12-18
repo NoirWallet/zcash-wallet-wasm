@@ -13,6 +13,14 @@ package built for the shipping wallet has no `Dkg`, `Signer`, `PcztTools` or the
 rest of the vault exports; a frontend that needs them must take
 `wasm-package-all`.
 
+`make build-bonsai-wasm` adds the dual-network Bonsai bindings to the parallel
+voting package. The extension uses `WebWallet.bonsai_status()` to discover
+runtime readiness. Testnet uses the [NU8 activation height](https://github.com/zcash/librustzcash/commit/ec819291632edf632b1f785484295f95edc245c6)
+and needs only one lightwalletd operator. Mainnet requires at least two independent
+operators until its activation height is known. Select an endpoint that serves PQ-aware `GetAddressUtxos` and
+`GetTaddressTransactions`. The wallet also uses `GetLightdInfo`, `GetBlock`,
+and `GetTransaction` to confirm activation, chain identity, and payment inputs.
+
 ## Requirements
 
 - Docker with Buildx and enough disk and memory for an optimized Rust/WASM build.

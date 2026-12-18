@@ -37,6 +37,8 @@ panic = "unwind"
 # Both dependency crates carry their own `[patch.crates-io]`, and neither applies here: only the patches of
 # the package being built take effect. This is the union of the two, kept identical to the root package's.
 [patch.crates-io]
+zcash_address = { path = "../../librustzcash/components/zcash_address" }
+shardtree = { path = "../shardtree" }
 voting-crypto-deps = { path = "../../zcash_voting/browser-deps/voting-crypto-deps" }
 pczt = { path = "../../librustzcash/pczt" }
 zcash_client_backend = { path = "../../librustzcash/zcash_client_backend" }

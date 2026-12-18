@@ -70,6 +70,8 @@ pub enum Error {
     AccountNotFound(u32),
     #[error("Account with given name not found")]
     AccountNameNotFound,
+    #[error("Account requires an Orchard or Sapling receiver")]
+    MissingShieldedReceiver,
     #[error("Account with name '{0}' already exists")]
     AccountExists(String),
     #[error("Transaction with given txid not found: {0}")]
@@ -91,6 +93,20 @@ pub enum Error {
     SpendabilityMetadataIncomplete { account_id: u32, note_count: usize, value_zats: u64 },
     #[error("{0}")]
     InsufficientTransferFunds(String),
+    #[error("Network fee changed. Review the transaction again.")]
+    TransferFeeChanged,
+    #[error("The transfer proposal changed. Request a new quote.")]
+    TransferQuoteChanged,
+    #[error("Bonsai payment changed. Request a new quote.")]
+    BonsaiQuoteChanged,
+    #[error("NU8 is not active on the synced chain.")]
+    BonsaiInactive,
+    #[error("Unable to confirm NU8 activation on the synced chain.")]
+    BonsaiActivationUnknown,
+    #[error("The selected Lightwalletd cannot serve Bonsai queries.")]
+    BonsaiPqUnavailable,
+    #[error("The Bonsai discovery checkpoint is no longer on the indexed chain. Restart discovery.")]
+    BonsaiDiscoveryReorg,
     #[error("Failed to prove Pczt: {0}")]
     PcztProve(String),
     #[error("Failed to send Pczt: {0}")]
@@ -104,6 +120,12 @@ pub enum Error {
     #[error("The caller rejected the snapshot taken before submitting a transaction")]
     CheckpointRejected,
 
+    #[error("Invalid transaction id: {0}")]
+    InvalidTransactionId(String),
+
+    #[error("The history of the transparent addresses this transaction draws on has not been read yet; retry after the next sync")]
+    TransparentHistoryIncomplete,
+
     #[error("Failed to sign Pczt: {0}")]
     PcztSign(String),
     #[error("Error attempting to get seed fingerprint.")]
@@ -114,12 +136,39 @@ pub enum Error {
     Decryption(String),
 }
 
+/// The JavaScript `name` a caller can match on, for the errors it is expected to handle.
+///
+/// Every other error arrives as a plain `Error` whose message carries the reason.
+fn javascript_error_name(error: &Error) -> Option<&'static str> {
+    match error {
+        Error::TransactionSubmissionUnknown { .. } => Some("TransactionSubmissionUnknown"),
+        Error::TransactionNotFound(_) => Some("TransactionNotFound"),
+        Error::TransparentHistoryIncomplete => Some("TransparentHistoryIncomplete"),
+        Error::TransferFeeChanged => Some("TransferFeeChanged"),
+        Error::TransferQuoteChanged => Some("TransferQuoteChanged"),
+        Error::InsufficientTransferFunds(_) => Some("InsufficientTransferFunds"),
+        Error::BonsaiQuoteChanged => Some("BonsaiQuoteChanged"),
+        Error::BonsaiInactive => Some("BonsaiInactive"),
+        Error::BonsaiActivationUnknown => Some("BonsaiActivationUnknown"),
+        Error::BonsaiPqUnavailable => Some("BonsaiPqUnavailable"),
+        Error::BonsaiDiscoveryReorg => Some("BonsaiDiscoveryReorg"),
+        _ => None,
+    }
+}
+
 impl From<Error> for JsValue {
     fn from(e: Error) -> Self {
         let error = js_sys::Error::new(&e.to_string());
-        if let Error::TransactionSubmissionUnknown { txid, .. } = &e {
-            error.set_name("TransactionSubmissionUnknown");
-            let _ = js_sys::Reflect::set(error.as_ref(), &JsValue::from_str("txId"), &JsValue::from_str(txid));
+        if let Some(name) = javascript_error_name(&e) {
+            error.set_name(name);
+        }
+        let txid = match &e {
+            Error::TransactionSubmissionUnknown { txid, .. } => Some(txid.clone()),
+            Error::TransactionNotFound(txid) => Some(txid.as_hex()),
+            _ => None,
+        };
+        if let Some(txid) = txid {
+            let _ = js_sys::Reflect::set(error.as_ref(), &JsValue::from_str("txId"), &JsValue::from_str(&txid));
         }
         error.into()
     }
@@ -132,7 +181,10 @@ where
     C: Display,
 {
     fn from(e: zcash_client_backend::sync::Error<A, B, C>) -> Self {
-        Self::Sync(e.to_string())
+        match e {
+            zcash_client_backend::sync::Error::Server(status) => Self::Grpc(status),
+            other => Self::Sync(other.to_string()),
+        }
     }
 }
 #[cfg(all(feature = "native-sdk", not(target_arch = "wasm32")))]
@@ -148,5 +200,24 @@ impl From<crate::voting::types::VotingApiError> for wasm_bindgen::JsValue {
         let error = js_sys::Error::new(&value.message);
         error.set_name(value.code.as_str());
         error.into()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn errors_a_caller_must_handle_carry_a_javascript_name() {
+        assert_eq!(
+            javascript_error_name(&Error::TransparentHistoryIncomplete),
+            Some("TransparentHistoryIncomplete")
+        );
+        assert_eq!(
+            javascript_error_name(&Error::TransactionNotFound(zcash_primitives::transaction::TxId::from_bytes([7; 32]))),
+            Some("TransactionNotFound")
+        );
+        assert_eq!(javascript_error_name(&Error::TransferFeeChanged), Some("TransferFeeChanged"));
+        assert_eq!(javascript_error_name(&Error::Generic("boom".into())), None);
     }
 }
