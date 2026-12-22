@@ -52,6 +52,7 @@ pub struct BonsaiVaultPayment {
 pub struct BonsaiVaultProposal {
     vault: BonsaiVault,
     indices: Vec<PqKeyIndex>,
+    change_index: Option<u32>,
     pczt: Pczt,
 }
 
@@ -159,6 +160,7 @@ impl BonsaiVaultPayment {
         Ok(BonsaiVaultProposal {
             vault: self.vault,
             indices,
+            change_index,
             pczt,
         })
     }

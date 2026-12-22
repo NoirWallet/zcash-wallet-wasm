@@ -33,11 +33,12 @@ build-frost-wasm:
 	wasm-pack build --target web --release --out-dir pkg-frost --features wasm-parallel,frost-vault -Z build-std=panic_abort,std
 	node tests/check_wasm_imports.mjs pkg-frost/zcash_wallet_wasm_bg.wasm
 
-# Everything the wallet can currently be built with: base + voting + frost.
+# Combined wallet with both vault engines.
 build-all-wasm:
-	wasm-pack build --target web --release --out-dir pkg-all --features wasm-parallel,voting,frost-vault -Z build-std=panic_abort,std --locked
+	wasm-pack build --target web --release --out-dir pkg-all --features wasm-parallel,voting,frost-vault,bonsai -Z build-std=panic_abort,std --locked
+	cp vault_host.mjs vault_storage.mjs pkg-all/
 	node tests/check_wasm_imports.mjs pkg-all/zcash_wallet_wasm_bg.wasm
-	@for n in Dkg Coordinator Signer Keyset ShareBackup Canary Deposit Verification MessageSet SessionMarker EnvelopeCodec PcztTools NoiseXx Sealed RosterManifest; do \
+	@for n in Dkg Coordinator Signer Keyset ShareBackup Canary Deposit Verification MessageSet SessionMarker EnvelopeCodec PcztTools NoiseXx Sealed RosterManifest BonsaiVault BonsaiVaultPayment BonsaiVaultProposal; do \
 		grep -q "class $$n" pkg-all/zcash_wallet_wasm.d.ts || { echo "missing vault export: $$n"; exit 1; }; \
 	done
 	@echo "vault exports present in pkg-all"
@@ -46,7 +47,7 @@ check-frost:
 	cargo check --target wasm32-unknown-unknown -Z build-std=panic_abort,std --features frost-vault
 
 check-all:
-	cargo check --target wasm32-unknown-unknown -Z build-std=panic_abort,std --features wasm-parallel,voting,frost-vault
+	cargo check --target wasm32-unknown-unknown -Z build-std=panic_abort,std --features wasm-parallel,voting,frost-vault,bonsai --locked
 
 # The vault crates plus a real wasm run of the protocol code. This is the gate that catches
 # problems the native tests cannot see (32-bit usize, linker flags, missing imports).
@@ -80,6 +81,10 @@ test-vault-wasm: build-vault-wasm
 test-voting-browser:
 	npm test
 	npm run typecheck:voting
+
+.PHONY: test-vault-browser
+test-vault-browser: build-all-wasm
+	VAULT_WASM_DIR=pkg-all npm test -- --project=desktop
 
 lint:
 	@cargo fmt --all --package zcash-wallet-wasm

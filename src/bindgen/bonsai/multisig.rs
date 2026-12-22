@@ -309,6 +309,10 @@ impl BonsaiVault {
         self.policy.threshold()
     }
 
+    pub fn own_slot(&self) -> usize {
+        self.policy.own_cosigner()
+    }
+
     pub fn participants(&self) -> usize {
         self.policy.batches().len()
     }

@@ -2,7 +2,7 @@ import { defineConfig } from '@playwright/test';
 
 export default defineConfig({
   testDir: './tests',
-  testMatch: 'voting_browser.spec.mjs',
+  testMatch: process.env.VAULT_WASM_DIR ? 'vault_browser.spec.mjs' : 'voting_browser.spec.mjs',
   timeout: 60000,
   workers: 1,
   use: {
