@@ -28,6 +28,9 @@ cross-origin isolation and `SharedArrayBuffer`, and correctly serve the WASM,
 JavaScript, and worker files. The extension's permissions, Content Security
 Policy, storage, and update mechanism are outside this repository.
 
+For the testnet vault build and Web, Swift and Kotlin examples, see
+[PCZT v3 integration](crates/noir-mobile/README.md#pczt-v3-integration).
+
 ## Compact block CDN
 
 Pass `{ baseUrl: "https://cdn.example.com/compact-blocks/v3" }` as the fifth
