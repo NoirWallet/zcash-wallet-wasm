@@ -54,6 +54,7 @@ check-all:
 # One shared target dir: these crates share almost every dependency, so without it each of the six
 # suites rebuilds Halo2 and the browser test suite takes the best part of half an hour.
 test-frost:
+	CARGO_TARGET_DIR=target/frost-tests cargo test --locked --target x86_64-unknown-linux-gnu --manifest-path crates/vault-backup/Cargo.toml
 	CARGO_TARGET_DIR=target/frost-tests cargo test --target x86_64-unknown-linux-gnu --manifest-path crates/frost-vault-core/Cargo.toml
 	CARGO_TARGET_DIR=target/frost-tests cargo test --target x86_64-unknown-linux-gnu --manifest-path crates/pczt-signer-core/Cargo.toml
 	CARGO_TARGET_DIR=target/frost-tests cargo test --target x86_64-unknown-linux-gnu --manifest-path crates/vault-keyset/Cargo.toml

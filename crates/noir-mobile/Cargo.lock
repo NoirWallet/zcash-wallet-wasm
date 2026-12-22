@@ -1436,8 +1436,6 @@ name = "noir-core"
 version = "0.1.0"
 dependencies = [
  "aes-gcm",
- "argon2",
- "chacha20poly1305 0.10.1",
  "ed25519-dalek",
  "frost-vault-core",
  "hex",
@@ -1455,6 +1453,7 @@ dependencies = [
  "thiserror",
  "uniffi",
  "ur",
+ "vault-backup",
  "vault-fixtures",
  "vault-keyset",
  "x25519-dalek",
@@ -2635,6 +2634,21 @@ dependencies = [
  "minicbor",
  "phf",
  "rand_xoshiro",
+]
+
+[[package]]
+name = "vault-backup"
+version = "0.1.0"
+dependencies = [
+ "argon2",
+ "chacha20poly1305 0.10.1",
+ "frost-vault-core",
+ "rand_core 0.6.4",
+ "reddsa 0.5.2",
+ "thiserror",
+ "vault-keyset",
+ "zcash_protocol",
+ "zeroize",
 ]
 
 [[package]]

@@ -1390,6 +1390,20 @@ macro_rules! impl_web_wallet {
                 Ok(*account_id)
             }
 
+            /// Check the stored imported account before associating a recovered vault with it.
+            #[cfg(feature = "frost-vault")]
+            pub async fn matches_vault_account(&self, account_id: u32, ufvk: &str, key_source: &str) -> Result<bool, Error> {
+                use zcash_client_backend::data_api::{Account, AccountPurpose, AccountSource};
+                let db = self.inner.db.read().await;
+                let Some(account) = db.get_account(account_id.into())? else {
+                    return Ok(false);
+                };
+                Ok(matches!(account.source(), AccountSource::Imported {
+                    purpose: AccountPurpose::Spending { derivation: None }, ..
+                }) && account.source().key_source() == Some(key_source)
+                    && account.ufvk().is_some_and(|key| key.encode(&self.inner.network).is_ok_and(|encoded| encoded == ufvk)))
+            }
+
             /// Get the HD account index for an account.
             ///
             /// This returns the ZIP-32 account index that was used to derive this account's keys.

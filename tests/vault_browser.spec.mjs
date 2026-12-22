@@ -29,6 +29,57 @@ test.beforeEach(async ({ page }) => {
   }, process.env.VAULT_WASM_DIR)
 })
 
+test('Ironwood activation requires both verified files and keeps the old account separate', async ({ page }) => {
+  const result = await page.evaluate(async () => {
+    const { wasm, device, message, fails } = window.vault
+    const { IronwoodVault } = await import('/vault_host.mjs')
+    const id = crypto.getRandomValues(new Uint8Array(16))
+    const peers = [0, 1].map(i => new wasm.Dkg(2, 2, i, id))
+    const broadcasts = new wasm.MessageSet()
+    const first = peers.map((peer, i) => {
+      const part = peer.part1()
+      broadcasts.set(i, part.broadcast())
+      return part.secret()
+    })
+    const second = peers.map((peer, i) => peer.part2(first[i], broadcasts))
+    const local = peers.map((peer, i) => {
+      const inbox = new wasm.MessageSet()
+      inbox.set(1 - i, second[1 - i].outgoing().get(i))
+      return peer.part3(second[i].secret(), broadcasts, inbox)
+    })
+    const secret = wasm.Keyset.generate_zip2005_sk()
+    const password = 'device backup fixture'
+    const a = new IronwoodVault(wasm, await device('ia', 0), id, false)
+    const b = new IronwoodVault(wasm, await device('ib', 1), id, false)
+    const { file, fingerprint } = a.create(local[0], secret, password)
+    const other = b.create(local[1], secret, password)
+    const before = await fails(() => a.active(fingerprint))
+    const proof = await b.verify(other.file, password, fingerprint)
+    const address = await a.activate(file, password, fingerprint, message(1, proof.confirmation))
+    const reopened = new IronwoodVault(wasm, await device('ia', 0), id, false)
+    const slot = await reopened.verify(file, password, fingerprint, share => share.slot())
+    let tip = 100
+    const wallet = {
+      matches_vault_account: (account, ufvk, source) =>
+        account === 2 && ufvk === proof.descriptor.ufvk && source === 'frost-zip2005',
+      get_wallet_summary: () => ({
+        chain_tip_height: 100, fully_scanned_height: 100, free() {},
+        account_balances: [[2, { orchard_total_balance: 71, ironwood_total_balance: 10, ironwood_balance: 7 }]],
+      }),
+      get_latest_height: () => tip,
+      get_ironwood_activation_height: () => 100,
+    }
+    const wrongAccount = await fails(() => reopened.attach(wallet, fingerprint, 'old', 1, 1))
+    await reopened.attach(wallet, fingerprint, 'new', 1, 2)
+    const funds = await reopened.balance(wallet, fingerprint)
+    tip--
+    const stale = await reopened.balance(wallet, fingerprint)
+    return [before, address === proof.descriptor.address, slot, wrongAccount, funds.active,
+      funds.recoverableZats.toString(), funds.postQuantumAuthorization, stale.active, stale.recoverableZats]
+  })
+  expect(result).toEqual([true, true, 0, true, true, '10', false, false, null])
+})
+
 test('authenticated batches, concurrent address issuance and device replacement', async ({ page }) => {
   const result = await page.evaluate(async () => {
     const { wasm: { BonsaiVault }, device, message, codec, fails } = window.vault

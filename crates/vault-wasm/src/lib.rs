@@ -59,6 +59,7 @@ fn slot_and_bytes(envelopes: Vec<Envelope>) -> js_sys::Array {
     out
 }
 
+mod backup;
 mod codec;
 mod dkg;
 mod fixtures;
@@ -67,6 +68,7 @@ mod shares;
 mod signing;
 mod transport;
 
+pub use backup::*;
 pub use codec::*;
 pub use dkg::*;
 #[cfg(feature = "test-fixtures")]

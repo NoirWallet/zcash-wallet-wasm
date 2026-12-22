@@ -1,0 +1,17 @@
+[package]
+name = "vault-backup"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+publish = false
+
+[dependencies]
+argon2 = { version = "0.5", default-features = false, features = ["alloc"] }
+chacha20poly1305 = { version = "0.10", default-features = false, features = ["alloc"] }
+frost-vault-core = { path = "../frost-vault-core" }
+rand_core = { version = "0.6", features = ["getrandom"] }
+reddsa = { version = "0.5.2", features = ["frost"] }
+thiserror = "2"
+vault-keyset = { path = "../vault-keyset" }
+zcash_protocol = { path = "../../librustzcash/components/zcash_protocol", default-features = false }
+zeroize = { version = "1", features = ["derive"] }

@@ -5,7 +5,7 @@ use sha2::Digest;
 use vault_keyset::VaultKeyset;
 use zcash_protocol::consensus::Network;
 
-fn network(mainnet: bool) -> Network {
+pub(super) fn network(mainnet: bool) -> Network {
     if mainnet {
         Network::MainNetwork
     } else {

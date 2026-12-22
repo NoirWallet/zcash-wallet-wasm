@@ -258,3 +258,132 @@ async function verifyStored(wallet, receipt) {
   check(raw?.length === receipt.rawTxLen &&
     hex(new Uint8Array(await crypto.subtle.digest('SHA-256', raw))) === receipt.rawTxSha256, 'Stored transaction changed')
 }
+
+const zipSource = 'frost-zip2005'
+
+// A device confirms only the public descriptor. The share never enters a peer message.
+export class IronwoodVault {
+  constructor(wasm, device, vaultId, mainnet) {
+    check(vaultId instanceof Uint8Array && vaultId.length === 16 && typeof mainnet === 'boolean', 'Invalid vault identity')
+    this.wasm = wasm
+    this.device = device
+    this.id = vaultId.slice()
+    this.mainnet = mainnet
+    this.name = 'ironwood:' + hex(vaultId)
+  }
+
+  create(localDkg, setupSecret, password) {
+    const { Keyset, ShareBackup, DeviceBackup } = this.wasm
+    const { keys, slot } = this.device
+    const group = localDkg.group_verifying_key()
+    const [[fvk, , , , fingerprint], qsk] = Keyset.derive_zip2005(group, setupSecret, this.mainnet, 0)
+    const key = localDkg.key_package()
+    const backup = new DeviceBackup(this.id, slot, this.mainnet, fingerprint)
+    let share, record
+    try {
+      share = new ShareBackup(key, slot, unhex(keys[slot]), this.id, group)
+      record = share.to_bytes()
+      const file = backup.seal(record, qsk, fvk, localDkg.public_key_package(), password)
+      return { file, fingerprint }
+    } finally {
+      key.fill(0)
+      qsk.fill(0)
+      record?.fill(0)
+      share?.free()
+      backup.free()
+    }
+  }
+
+  // Read back the saved file against the independently confirmed fingerprint.
+  async verify(file, password, fingerprint, useShare) {
+    const { Keyset, ShareBackup, DeviceBackup } = this.wasm
+    const { keys, slot, threshold } = this.device
+    const backup = new DeviceBackup(this.id, slot, this.mainnet, fingerprint)
+    let share, record, qsk, fvk, publicPackage
+    try {
+      ;[record, qsk, fvk, publicPackage] = backup.open(file, password, keys.length, threshold)
+      const group = fvk.slice(0, 32)
+      share = ShareBackup.from_bytes(record, group, slot)
+      check(equal(share.device_id(), unhex(keys[slot])), 'Backup belongs to another device')
+      const [, ufvk, address, , actual] = Keyset.restore_zip2005(group, fvk, qsk, this.mainnet, 0)
+      check(equal(fingerprint, actual) && Keyset.address_is_shielded_only(address), 'Wrong recovery target')
+      const descriptor = {
+        source: zipSource, id: hex(this.id), mainnet: this.mainnet, keys, threshold,
+        fingerprint: hex(actual), fvk: hex(fvk), ufvk, address, group: hex(await digest(publicPackage)),
+      }
+      const confirmation = await digest(new TextEncoder().encode(JSON.stringify(descriptor)))
+      if (useShare) {
+        const active = await this.active(actual)
+        check(active.confirmation === hex(confirmation), 'Backup does not match active vault')
+        return await useShare(share, publicPackage)
+      }
+      return { descriptor, confirmation }
+    } finally {
+      record?.fill(0)
+      qsk?.fill(0)
+      share?.free()
+      backup.free()
+    }
+  }
+
+  async activate(file, password, fingerprint, messages) {
+    const { descriptor, confirmation } = await this.verify(file, password, fingerprint)
+    const approvals = this.device.collect(confirmation, messages)
+    check(approvals.every(value => equal(value, confirmation)), 'Devices confirmed different Ironwood vaults')
+    const value = { descriptor, slot: this.device.slot, confirmation: hex(confirmation) }
+    await this.device.storage.commit({ [this.name]: { revision: 0, value } })
+    return descriptor.address
+  }
+
+  async active(fingerprint) {
+    const { value } = await this.device.storage.read(this.name)
+    const d = value?.descriptor
+    check(d?.source === zipSource && d.mainnet === this.mainnet && d.id === hex(this.id) &&
+      d.fingerprint === hex(fingerprint) && value.slot === this.device.slot && equal(d.keys, this.device.keys) &&
+      d.threshold === this.device.threshold, 'Ironwood vault is not confirmed')
+    return value
+  }
+
+  async attach(wallet, fingerprint, name, birthdayHeight, existingId) {
+    const { descriptor } = await this.active(fingerprint)
+    const current = await this.device.storage.read(this.name)
+    check(current.value.accountId == null, 'Vault account already attached')
+    const id = existingId ?? await wallet.create_account_ufvk_external(name, descriptor.ufvk, birthdayHeight, zipSource)
+    check(await wallet.matches_vault_account(id, descriptor.ufvk, zipSource), 'Unexpected vault account')
+    const value = { ...current.value, accountId: id }
+    await this.device.storage.commit({ [this.name]: { revision: current.revision, value } })
+    return id
+  }
+
+  async balance(wallet, fingerprint) {
+    const { accountId, descriptor } = await this.active(fingerprint)
+    check(accountId != null && await wallet.matches_vault_account(accountId, descriptor.ufvk, zipSource), 'Unexpected vault account')
+    const summary = await wallet.get_wallet_summary()
+    try {
+      const balance = summary?.account_balances.find(([id]) => id === accountId)?.[1]
+      check(balance, 'Vault scan required')
+      const activation = wallet.get_ironwood_activation_height()
+      const tip = await wallet.get_latest_height()
+      const synced = summary.chain_tip_height === tip && summary.fully_scanned_height === tip
+      return {
+        private: true, multisig: true, postQuantumAuthorization: false,
+        orchardZats: BigInt(balance.orchard_total_balance),
+        ironwoodZats: BigInt(balance.ironwood_total_balance),
+        recoverableZats: synced ? BigInt(balance.ironwood_total_balance) : null,
+        spendableZats: synced ? BigInt(balance.ironwood_balance) : null,
+        active: synced && activation != null && tip >= activation,
+      }
+    } finally {
+      summary?.free()
+    }
+  }
+
+  async reviewMigration(wallet, fingerprint, source, intent, pczt) {
+    const { descriptor } = await this.active(fingerprint)
+    check((await this.balance(wallet, fingerprint)).active, 'Ironwood is not active or the wallet is behind')
+    check(source.keySource !== zipSource && source.ufvk !== descriptor.ufvk &&
+      await wallet.matches_vault_account(source.accountId, source.ufvk, source.keySource), 'Unexpected source account')
+    const original = this.wasm.Keyset.fvk_from_ufvk(source.ufvk)
+    return intent.review_migration(pczt, original, unhex(descriptor.fvk), unhex(descriptor.fingerprint), 0)
+  }
+}
