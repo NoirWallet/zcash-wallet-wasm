@@ -1,4 +1,4 @@
-//! Offline, PQ-only testnet payments. Every signer rebuilds the same unsigned PCZT.
+//! Offline testnet vault payments. Every signer verifies the same unsigned PCZT.
 
 use super::super::read_utxos::parse_receiver;
 use super::{
@@ -54,6 +54,8 @@ pub struct BonsaiVaultProposal {
     indices: Vec<PqKeyIndex>,
     change_index: Option<u32>,
     pczt: Pczt,
+    #[cfg(feature = "frost-vault")]
+    ironwood_field: Option<Vec<u8>>,
 }
 
 #[wasm_bindgen]
@@ -190,6 +192,8 @@ impl BonsaiVaultPayment {
             indices,
             change_index,
             pczt,
+            #[cfg(feature = "frost-vault")]
+            ironwood_field: None,
         })
     }
 }
@@ -240,19 +244,28 @@ impl BonsaiVaultProposal {
 
     /// Accept one complete PCZT copy per signing device in any order.
     pub fn finalize_pczt(self, first: &[u8], second: &[u8], third: Option<Vec<u8>>) -> Result<Vec<u8>, Error> {
+        let (slots, signatures) = self.replies(first, second, third.as_deref())?;
+        self.finalize(&slots, &signatures)
+    }
+}
+
+impl BonsaiVaultProposal {
+    fn replies(&self, first: &[u8], second: &[u8], third: Option<&[u8]>) -> Result<(Vec<u8>, Vec<u8>), Error> {
         if self.vault.threshold() != 2 + u8::from(third.is_some()) {
             return Err(invalid());
         }
         let unsigned = self.encode()?;
         let mut slots = Vec::new();
         let mut signatures = Vec::new();
-        for reply in [Some(first), Some(second), third.as_deref()].into_iter().flatten() {
+        for reply in [Some(first), Some(second), third].into_iter().flatten() {
             slots.push(self.read_reply(&unsigned, reply, &mut signatures)?);
         }
-        self.finalize(&slots, &signatures)
+        Ok((slots, signatures))
     }
 }
 
+#[cfg(feature = "frost-vault")]
+pub mod mixed;
 mod review;
 mod store;
 mod usage;
@@ -265,10 +278,25 @@ struct EncodedProposal {
 impl BonsaiVaultProposal {
     // The pinned PCZT codec predates ZIP 374's variable-length key paths.
     fn encode(&self) -> Result<EncodedProposal, Error> {
+        #[cfg(feature = "frost-vault")]
+        if let Some(field) = &self.ironwood_field {
+            let mut encoded = self.prefix(false)?;
+            encoded.bytes.extend(field);
+            return Ok(encoded);
+        }
+        let mut encoded = self.prefix(true)?;
+        encoded.bytes.push(0);
+        Ok(encoded)
+    }
+
+    fn prefix(&self, include_origins: bool) -> Result<EncodedProposal, Error> {
         let bundle = self.pczt.pq_transparent();
         let mut signature_offsets = Vec::with_capacity(self.indices.len());
         let mut bytes = b"PCZT\x03\0\0\0".to_vec();
         bytes.extend(postcard::to_allocvec(self.pczt.global()).map_err(failed)?);
+        if bundle.inputs().is_empty() && bundle.outputs().is_empty() {
+            return Err(invalid());
+        }
         bytes.extend([1, 0, 0]); // Transparent bundle, empty legacy inputs and outputs.
         bytes.extend(postcard::to_allocvec(&bundle.inputs().len()).map_err(failed)?);
         for (input, &index) in bundle.inputs().iter().zip(&self.indices) {
@@ -296,8 +324,10 @@ impl BonsaiVaultProposal {
                 bytes.extend_from_slice(signature);
             }
             let mut origins = BTreeMap::new();
-            for batch in self.vault.policy.batches() {
-                origins.insert(batch.key(index).ok_or_else(invalid)?, origin(batch, index));
+            if include_origins {
+                for batch in self.vault.policy.batches() {
+                    origins.insert(batch.key(index).ok_or_else(invalid)?, origin(batch, index));
+                }
             }
             bytes.push(origins.len() as u8);
             for (key, origin) in origins {
@@ -312,7 +342,7 @@ impl BonsaiVaultProposal {
             bytes.extend(postcard::to_allocvec(&(u64::from(coin.value()), coin.format(), coin.scheme(), coin.commitment())).map_err(failed)?);
             bytes.extend([0; 4]); // No body, key origins, user address or proprietary fields.
         }
-        bytes.extend([0; 3]); // No Sapling, Orchard or Ironwood bundles.
+        bytes.extend([0; 2]); // No Sapling or Orchard bundles.
         Ok(EncodedProposal { bytes, signature_offsets })
     }
 
@@ -389,7 +419,8 @@ impl BonsaiVaultProposal {
     /// Concatenate each device's reply in slot order. Verify all inputs before extracting.
     pub fn finalize(self, slots: &[u8], replies: &[u8]) -> Result<Vec<u8>, Error> {
         let stride = self.indices.len() * bonsai::SIGNATURE_BYTES;
-        if slots.len() != usize::from(self.vault.threshold())
+        let required = if self.indices.is_empty() { 0 } else { usize::from(self.vault.threshold()) };
+        if slots.len() != required
             || replies.len() != slots.len() * stride
             || slots
                 .iter()

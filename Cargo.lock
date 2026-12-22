@@ -5062,6 +5062,7 @@ dependencies = [
  "getset",
  "postcard",
  "rand 0.10.3",
+ "rand_core 0.10.1",
  "secp256k1",
  "serde",
  "zakura-address",

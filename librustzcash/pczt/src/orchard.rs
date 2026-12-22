@@ -1054,6 +1054,16 @@ pub(crate) mod v2 {
     }
 
     impl Bundle {
+        pub(super) fn for_signer(&mut self) -> usize {
+            self.bsk = None;
+            self.zkproof = None;
+            for action in &mut self.actions {
+                action.spend.witness = None;
+                action.spend.dummy_sk = None;
+            }
+            self.actions.len()
+        }
+
         pub(crate) fn into_logical(self) -> Result<super::Bundle, crate::ParseError> {
             Ok(super::Bundle {
                 actions: self
@@ -2172,6 +2182,35 @@ impl Action {
 
 #[cfg(feature = "orchard")]
 impl Bundle {
+    /// Decode exactly the optional Ironwood field shared by ZIP 374 v2 and v3.
+    /// Transaction-level validation and signature hashes must come from the full PCZT.
+    pub fn decode_ironwood_field(bytes: &[u8]) -> Option<(Self, orchard::pczt::Bundle)> {
+        let (wire, rest) = postcard::take_from_bytes::<Option<v2::Bundle>>(bytes).ok()?;
+        if !rest.is_empty() {
+            return None;
+        }
+        let mut bundle = wire?.into_logical().ok()?;
+        bundle.resolve_fields().ok()?;
+        let parsed = bundle
+            .clone()
+            .into_ironwood_parsed(crate::common::AnchorRequirement::for_pre_authorization(
+                zcash_protocol::constants::V7_TX_VERSION,
+            ))
+            .ok()?;
+        Some((bundle, parsed.bundle))
+    }
+
+    /// Keep proof generation and binding secrets on the coordinator.
+    pub fn ironwood_signer_field(bytes: &[u8]) -> Option<(Vec<u8>, usize)> {
+        let (wire, rest) = postcard::take_from_bytes::<Option<v2::Bundle>>(bytes).ok()?;
+        if !rest.is_empty() {
+            return None;
+        }
+        let mut bundle = wire?;
+        let count = bundle.for_signer();
+        Some((postcard::to_allocvec(&Some(bundle)).ok()?, count))
+    }
+
     /// Resolves fields that are optionally redacted in the PCZT but implied by
     /// other known fields.
     ///

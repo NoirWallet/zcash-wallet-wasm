@@ -31,6 +31,7 @@ panic-harness = []
 # FROST Secure Vault. Off by default so the shipping wallet is unchanged; enabling it proves the
 # protocol crates link and feature-unify with the wallet's threaded wasm configuration.
 frost-vault = [
+    "zakura-bonsai-pczt?/prover",
     "dep:frost-vault-core",
     "dep:pczt-signer-core",
     "dep:vault-keyset",

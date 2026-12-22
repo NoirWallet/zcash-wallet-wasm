@@ -393,6 +393,62 @@ fn review_bundle(pczt: &Pczt, fvk_bytes: &[u8; 96], pool: ValuePool, signer: Opt
         ValuePool::Orchard => pczt.orchard(),
         ValuePool::Ironwood => pczt.ironwood(),
     };
+    let mut result = None;
+    let read = |parsed: &orchard::pczt::Bundle| {
+        let digest = |i| signer.and_then(|s| action_digest(s, pool, i).ok());
+        result = Some(review_actions(bundle, parsed, fvk_bytes, pool, signer.map(|_| &digest as &ActionDigest)));
+        Ok(())
+    };
+    let verifier = Verifier::new(pczt.clone());
+    match pool {
+        ValuePool::Orchard => verifier.with_orchard::<(), _>(read),
+        ValuePool::Ironwood => verifier.with_ironwood::<(), _>(read),
+    }
+    .map_err(|_| ReviewError::Impossible {
+        reason: "invalid shielded bundle",
+    })?;
+    result.ok_or(ReviewError::Impossible {
+        reason: "missing shielded bundle",
+    })?
+}
+
+type ActionDigest<'a> = dyn Fn(usize) -> Option<[u8; 32]> + 'a;
+
+/// The caller computes every digest from the same full v3 PCZT that supplied this field.
+pub fn review_ironwood_v3(
+    field: &[u8],
+    fvk: &[u8; 96],
+    digests: &[[u8; 32]],
+) -> Result<(Vec<ReviewedSpend>, Vec<ReviewedOutput>, Vec<frost_vault_core::session::ActionAuthorization>), ReviewError> {
+    let (wire, parsed) = pczt::orchard::Bundle::decode_ironwood_field(field).ok_or(ReviewError::Impossible {
+        reason: "invalid Ironwood field",
+    })?;
+    if wire.actions().len() != digests.len() || digests.is_empty() || digests.len() > frost_vault_core::session::MAX_ACTIONS {
+        return Err(ReviewError::Impossible {
+            reason: "wrong number of Ironwood digests",
+        });
+    }
+    let reviewed = review_actions(&wire, &parsed, fvk, ValuePool::Ironwood, Some(&|i| digests.get(i).copied()))?;
+    let actions = reviewed
+        .material
+        .into_iter()
+        .map(|m| frost_vault_core::session::ActionAuthorization {
+            pool: 1,
+            index: m.action_index,
+            digest: digests[m.action_index as usize],
+            alpha: m.alpha,
+        })
+        .collect();
+    Ok((reviewed.spends, reviewed.outputs, actions))
+}
+
+fn review_actions(
+    bundle: &pczt::orchard::Bundle,
+    parsed: &orchard::pczt::Bundle,
+    fvk_bytes: &[u8; 96],
+    pool: ValuePool,
+    signer: Option<&ActionDigest>,
+) -> Result<ReviewedBundle, ReviewError> {
     let fvk = FullViewingKey::from_bytes(fvk_bytes).ok_or(ReviewError::InvalidViewingKey)?;
     // The group key this viewing key belongs to; every "is this action ours" check below derives from it.
     let mut fvk_ak = [0u8; 32];
@@ -404,7 +460,7 @@ fn review_bundle(pczt: &Pczt, fvk_bytes: &[u8; 96], pool: ValuePool, signer: Opt
     use ff::PrimeField;
     let mut memos: Vec<MemoReview> = vec![MemoReview::NotReadable; bundle.actions().len()];
     let mut spend_error: Option<ReviewError> = None;
-    let read = |bundle: &orchard::pczt::Bundle| {
+    let mut read = |bundle: &orchard::pczt::Bundle| -> Result<(), orchard::pczt::VerifyError> {
         bundle.verify_cross_address_restriction()?;
         for (index, action) in bundle.actions().iter().enumerate() {
             // The per-action value commitment must open to this action's own values. Without this a
@@ -435,7 +491,7 @@ fn review_bundle(pczt: &Pczt, fvk_bytes: &[u8; 96], pool: ValuePool, signer: Opt
             let index = index as u32;
             let spend = action.spend();
             if let (Some(signer), Some(sig)) = (signer, spend.spend_auth_sig()) {
-                if !action_digest(signer, pool, index as usize).is_ok_and(|digest| spend.rk().verify(&digest, sig).is_ok()) {
+                if !signer(index as usize).is_some_and(|digest| spend.rk().verify(&digest, sig).is_ok()) {
                     spend_error = Some(ReviewError::Malformed {
                         action_index: index,
                         field: "spend authorization signature",
@@ -473,12 +529,7 @@ fn review_bundle(pczt: &Pczt, fvk_bytes: &[u8; 96], pool: ValuePool, signer: Opt
         }
         Ok(())
     };
-    let verifier = Verifier::new(pczt.clone());
-    match pool {
-        ValuePool::Orchard => verifier.with_orchard::<(), _>(read),
-        ValuePool::Ironwood => verifier.with_ironwood::<(), _>(read),
-    }
-    .map_err(|_| ReviewError::Impossible {
+    read(parsed).map_err(|_| ReviewError::Impossible {
         reason: "the PCZT could not be read by the verifier role",
     })?;
     if let Some(error) = spend_error {

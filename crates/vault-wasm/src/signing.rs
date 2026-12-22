@@ -90,16 +90,12 @@ pub struct VaultApproval {
 impl VaultApproval {
     pub fn coordinator(&self, session_id: &[u8], participants: u16, threshold: u16, signers: &[u8], public_key_package: &[u8]) -> Result<Coordinator, JsError> {
         let cfg = SessionConfig::for_roster(fixed(session_id)?, participants, threshold, signers.to_vec()).map_err(err)?;
-        let keys = PublicKeyPackage::deserialize(public_key_package).map_err(err)?;
-        let inner = CoordinatorSession::new_bound(cfg, keys, self.reviewed.authorization().clone()).map_err(err)?;
-        Ok(Coordinator { inner })
+        Coordinator::from_review(cfg, public_key_package, self.reviewed.authorization())
     }
 
     pub fn signer(&self, session_id: &[u8], my_slot: u8, participants: u16, threshold: u16, signers: &[u8], key_package: &[u8]) -> Result<Signer, JsError> {
         let cfg = SessionConfig::for_roster(fixed(session_id)?, participants, threshold, signers.to_vec()).map_err(err)?;
-        let key_package = KeyPackage::deserialize(key_package).map_err(err)?;
-        let inner = SignerSession::new_bound(cfg, my_slot, &key_package, self.reviewed.authorization().clone()).map_err(err)?;
-        Ok(Signer { inner, key_package })
+        Signer::from_review(cfg, my_slot, key_package, self.reviewed.authorization())
     }
 
     pub fn apply_signatures(&self, kept: &[u8], signatures: &[u8]) -> Result<js_sys::Uint8Array, JsError> {
@@ -116,6 +112,22 @@ impl VaultApproval {
 #[wasm_bindgen]
 pub struct Coordinator {
     inner: CoordinatorSession,
+}
+
+impl Coordinator {
+    pub fn from_review(cfg: SessionConfig, public: &[u8], auth: &frost_vault_core::session::Authorization) -> Result<Self, JsError> {
+        let keys = PublicKeyPackage::deserialize(public).map_err(err)?;
+        let inner = CoordinatorSession::new_bound(cfg, keys, auth.clone()).map_err(err)?;
+        Ok(Self { inner })
+    }
+}
+
+impl Signer {
+    pub fn from_review(cfg: SessionConfig, slot: u8, key: &[u8], auth: &frost_vault_core::session::Authorization) -> Result<Self, JsError> {
+        let key_package = KeyPackage::deserialize(key).map_err(err)?;
+        let inner = SignerSession::new_bound(cfg, slot, &key_package, auth.clone()).map_err(err)?;
+        Ok(Self { inner, key_package })
+    }
 }
 
 #[wasm_bindgen]
