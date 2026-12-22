@@ -521,7 +521,7 @@ mod tests {
         let mut raw = Vec::new();
         funding.write(&mut raw).unwrap();
         #[cfg(feature = "frost-vault")]
-        payment::mixed::exercise(&alice, &carol, &raw, &recipient);
+        payment::mixed::exercise(&alice, &carol, &raw, &recipient).await;
         let build = |vault: &BonsaiVault, amount| {
             let mut payment = vault.payment(&hash).unwrap();
             payment.add_input(&raw, 0, 0).unwrap();

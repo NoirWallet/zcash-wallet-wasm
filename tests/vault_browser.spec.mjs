@@ -99,12 +99,55 @@ test('Ironwood activation requires both verified files and keeps the old account
     const wrongAccount = await fails(() => reopened.attach(wallet, fingerprint, 'old', 1, 1))
     await reopened.attach(wallet, fingerprint, 'new', 1, 2)
     const funds = await reopened.balance(wallet, fingerprint)
+    await b.activate(other.file, password, fingerprint, message(0, proof.confirmation))
+    await b.attach(wallet, fingerprint, 'new', 1, 2)
+    const phrase = 'abandon '.repeat(11) + 'about'
+    const batches = ['a', 'b'].map(pass => wasm.BonsaiVault.export_batch('test', phrase, pass, 0, 0, 1))
+    const left = reopened.device.propose(wasm.BonsaiVault, phrase, 'a', batches[0], message(1, batches[1]))
+    const right = b.device.propose(wasm.BonsaiVault, phrase, 'b', batches[1], message(0, batches[0]))
+    const verified = await b.device.confirmation(right, right.policy_bytes())
+    await reopened.device.activate(left, left.policy_bytes(), message(1, verified))
+    await b.device.activate(right, right.policy_bytes(), message(0, verified))
+    const pq = await reopened.device.issue(left)
+    const [[fvk, , , rawAddress]] = wasm.Keyset.derive_zip2005(local[0].group_verifying_key(), secret, false, 0)
+    const addNote = payment => payment.add_note(rawAddress, 700000n, new Uint8Array(32).fill(2),
+      new Uint8Array(32).fill(1), 0, new Uint8Array(1024))
+    const preview = left.payment(left.policy_hash()).with_ironwood(fvk, fingerprint)
+    const selected = window.vault.hex(addNote(preview))
+    preview.free()
+    wallet.bonsai_status = () => 'ready'
+    wallet.add_mixed_vault_notes = (_, payment) => { addNote(payment); return payment }
+    wallet.verify_mixed_vault_payment = () => 4726200
+    const spec = {
+      inputs: [], nullifiers: [selected], targetHeight: 4726201, pqAddress: pq.address, pqZats: 700000n,
+      ironwoodReceiver: new Uint8Array(), ironwoodZats: 0n,
+    }
+    spec.feeZats = await reopened.quoteMixed(wallet, left, fingerprint, spec)
+    spec.pqZats -= spec.feeZats
+    const { proposal, request } = await reopened.prepareMixed(wallet, left, fingerprint, spec)
+    const refused = await fails(() => b.reviewMixed(wallet, right, fingerprint, spec, request, () => false))
+    const session = crypto.getRandomValues(new Uint8Array(16))
+    const slots = new Uint8Array([0, 1])
+    const coordinator = proposal.coordinator(session, slots, local[0].public_key_package())
+    const signers = []
+    for (const [vault, policy, backup] of [[reopened, left, file], [b, right, other.file]]) {
+      const approved = await vault.reviewMixed(wallet, policy, fingerprint, spec, request, () => true)
+      signers.push(await vault.mixedSigner(approved, backup, password, fingerprint, session, slots))
+    }
+    for (const [i, init] of coordinator.init_all()) coordinator.accept_commitments(signers[i].init(init))
+    coordinator.prepare_bound_payload()
+    for (const [i, payload] of coordinator.payloads()) {
+      signers[i].bound_payload(payload)
+      signers[i].approve()
+      coordinator.accept_share(signers[i].share())
+    }
+    const signatures = coordinator.aggregate()
     tip--
     const stale = await reopened.balance(wallet, fingerprint)
-    return [before, address === proof.descriptor.address, slot, wrongAccount, funds.active,
+    return [refused, signatures.length, before, address === proof.descriptor.address, slot, wrongAccount, funds.active,
       funds.recoverableZats.toString(), funds.postQuantumAuthorization, stale.active, stale.recoverableZats]
   })
-  expect(result).toEqual([true, true, 0, true, true, '10', false, false, null])
+  expect(result).toEqual([true, 64, true, true, 0, true, true, '10', false, false, null])
 })
 
 test('authenticated batches, concurrent address issuance and device replacement', async ({ page }) => {

@@ -29,6 +29,8 @@ use wasm_bindgen::prelude::*;
 
 mod fund_core;
 pub(super) mod mempool;
+#[cfg(all(feature = "bonsai", feature = "frost-vault"))]
+mod mixed;
 
 use fund_core::*;
 use zcash_address::ZcashAddress;
@@ -1500,6 +1502,52 @@ macro_rules! impl_web_wallet {
                 if db.block_metadata(height.into())?.is_none_or(|block| hex::encode(block.block_hash().0) != hash) {
                     return Err(Error::BonsaiQuoteChanged);
                 }
+                Ok(crate::bindgen::value::to_value(&spend.store(&mut db, account_id.into(), height)?)?)
+            }
+
+            #[cfg(all(feature = "bonsai", feature = "frost-vault"))]
+            pub async fn mixed_vault_notes(&self, account_id: u32, fvk: &[u8]) -> Result<BindingValue, Error> {
+                let db = self.inner.db.read().await;
+                let height = db.chain_height()?.ok_or(Error::IronwoodAnchorUnavailable)?;
+                let state = mixed::Selection::new(account_id, fvk, self.inner.query_confirmations_policy())?;
+                state.available(&db, u32::from(height))
+            }
+
+            #[cfg(all(feature = "bonsai", feature = "frost-vault"))]
+            pub async fn add_mixed_vault_notes(
+                &self, account_id: u32, mut payment: mixed::MixedVaultPayment, nullifiers: &[u8],
+            ) -> Result<mixed::MixedVaultPayment, Error> {
+                let state = mixed::Selection::new(account_id, &payment.fvk, self.inner.query_confirmations_policy())?;
+                let mut db = self.inner.db.write().await;
+                state.add_notes(&mut db, &mut payment, nullifiers)?;
+                Ok(payment)
+            }
+
+            #[cfg(all(feature = "bonsai", feature = "frost-vault"))]
+            pub async fn verify_mixed_vault_payment(&self, account_id: u32, proposal: &mixed::MixedVaultProposal, request: &[u8]) -> Result<u32, Error> {
+                let (height, hash) = self.check_vault_snapshot(&proposal.inner, request).await?;
+                let state = mixed::Selection::new(account_id, &proposal.authorization.account, self.inner.query_confirmations_policy())?;
+                let mut db = self.inner.db.write().await;
+                state.check(&mut db, height, &hash, &proposal.nullifiers, proposal.anchor()?)?;
+                Ok(height)
+            }
+
+            #[cfg(all(feature = "bonsai", feature = "frost-vault"))]
+            pub async fn store_mixed_vault_payment(
+                &self, account_id: u32, proposal: mixed::MixedVaultProposal, request: &[u8], frost: &[u8],
+                first: Option<Vec<u8>>, second: Option<Vec<u8>>, third: Option<Vec<u8>>,
+            ) -> Result<BindingValue, Error> {
+                let (height, hash) = self.check_vault_snapshot(&proposal.inner, request).await?;
+                let state = mixed::Selection::new(account_id, &proposal.authorization.account, self.inner.query_confirmations_policy())?;
+                let notes = proposal.nullifiers.clone();
+                let anchor = proposal.anchor()?;
+                {
+                    let mut db = self.inner.db.write().await;
+                    state.check(&mut db, height, &hash, &notes, anchor)?;
+                }
+                let spend = proposal.extract_spend(request, frost, first, second, third)?;
+                let mut db = self.inner.db.write().await;
+                state.check(&mut db, height, &hash, &notes, anchor)?;
                 Ok(crate::bindgen::value::to_value(&spend.store(&mut db, account_id.into(), height)?)?)
             }
 

@@ -12,8 +12,7 @@ use zcash_protocol::{PoolType, value::Zatoshis};
 
 pub(crate) struct VaultSpend {
     tx: Transaction,
-    recipient: ZcashAddress,
-    value: Zatoshis,
+    outputs: Vec<(usize, PoolType, ZcashAddress, Zatoshis)>,
     fee: Zatoshis,
     receipt: serde_json::Value,
 }
@@ -26,6 +25,12 @@ impl BonsaiVaultProposal {
         let fee = Zatoshis::from_u64(self.fee())?;
         let policy = self.vault.hash;
         let raw = self.finalize_pczt(first, second, third)?;
+        VaultSpend::from_raw(raw, policy, fee, vec![(0, PoolType::TRANSPARENT, recipient, value)])
+    }
+}
+
+impl VaultSpend {
+    pub(super) fn from_raw(raw: Vec<u8>, policy: [u8; 32], fee: Zatoshis, outputs: Vec<(usize, PoolType, ZcashAddress, Zatoshis)>) -> Result<Self, Error> {
         let mut reader = raw.as_slice();
         let tx = Transaction::read_and_validate_v7(&mut reader).map_err(|_| invalid())?;
         if !reader.is_empty() {
@@ -39,13 +44,7 @@ impl BonsaiVaultProposal {
             "rawTxLen": raw.len(),
             "expiryHeight": u32::from(tx.expiry_height()),
         });
-        Ok(VaultSpend {
-            tx,
-            recipient,
-            value,
-            fee,
-            receipt,
-        })
+        Ok(VaultSpend { tx, outputs, fee, receipt })
     }
 }
 
@@ -55,19 +54,26 @@ impl VaultSpend {
         if self.tx.expiry_height() < target.into() || db.get_account(account)?.is_none() {
             return Err(Error::BonsaiQuoteChanged);
         }
-        let bundle = self.tx.transparent_bundle().ok_or_else(invalid)?;
-        let inputs = bundle.pq_inputs().iter().map(|input| input.prevout().clone()).collect();
-        db.ensure_pq_inputs_available(&inputs, target.into())
-            .map_err(crate::bindgen::wallet::bonsai_input_error)?;
-        let outputs = [SentTransactionOutput::from_parts(
-            0,
-            Recipient::External {
-                recipient_address: self.recipient,
-                output_pool: PoolType::TRANSPARENT,
-            },
-            self.value,
-            None,
-        )];
+        if let Some(bundle) = self.tx.transparent_bundle() {
+            let inputs = bundle.pq_inputs().iter().map(|input| input.prevout().clone()).collect();
+            db.ensure_pq_inputs_available(&inputs, target.into())
+                .map_err(crate::bindgen::wallet::bonsai_input_error)?;
+        }
+        let outputs = self
+            .outputs
+            .into_iter()
+            .map(|(index, output_pool, recipient_address, value)| {
+                SentTransactionOutput::from_parts(
+                    index,
+                    Recipient::External {
+                        recipient_address,
+                        output_pool,
+                    },
+                    value,
+                    None,
+                )
+            })
+            .collect::<Vec<_>>();
         db.store_transactions_to_be_sent(&[SentTransaction::new(
             &self.tx,
             time::OffsetDateTime::now_utc(),

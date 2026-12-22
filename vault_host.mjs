@@ -198,13 +198,11 @@ export class VaultDevice {
     }
   }
 
-  // Each signer downloads the selected funding transactions and rebuilds the same proposal.
-  async prepare(wallet, vault, inputs, targetHeight, destination) {
+  async funded(wallet, vault, inputs) {
     const { value } = await this.storage.read('policy:' + vault.usage_key())
     this.assertActive(vault, value)
-    check(await wallet.bonsai_status() === 'ready' && inputs.length > 0, 'Vault payment unavailable')
+    check(await wallet.bonsai_status() === 'ready', 'Vault payment unavailable')
     const payment = vault.payment(unhex(value.hash))
-    let consumed = false
     try {
       const funding = new Map()
       for (const { txid, outputIndex, addressIndex } of inputs) {
@@ -212,6 +210,18 @@ export class VaultDevice {
         if (!funding.has(txid)) funding.set(txid, await wallet.bonsai_vault_funding(txid))
         payment.add_input(funding.get(txid), outputIndex, addressIndex)
       }
+      return payment
+    } catch (error) {
+      payment.free()
+      throw error
+    }
+  }
+
+  async prepare(wallet, vault, inputs, targetHeight, destination) {
+    check(inputs.length > 0, 'Missing vault inputs')
+    const payment = await this.funded(wallet, vault, inputs)
+    let consumed = false
+    try {
       check(isIndex(targetHeight), 'Invalid target height')
       if (destination.replacement) {
         const { replacement, index } = destination
@@ -252,6 +262,10 @@ export class VaultDevice {
     const fee = proposal.fee()
     check(await approve(reviewed) === true, 'Payment not approved')
     await wallet.verify_bonsai_vault_payment(proposal, request)
+    return this.signWithStore(key, policy, proposal, request, fee, phrase, passphrase)
+  }
+
+  async signWithStore(key, policy, proposal, request, fee, phrase, passphrase) {
     const name = 'usage:' + key
     const { revision, value } = await this.storage.read(name)
     check(value, 'Missing signing history')
@@ -270,6 +284,10 @@ export class VaultDevice {
     const review = this.review(vault, active.value, proposal, request)
     check(replies.length === this.threshold, 'Unexpected vault payment')
     const result = await wallet.store_bonsai_vault_payment(accountId, proposal, request, ...replies)
+    return this.record(wallet, name, active, accountId, review, result)
+  }
+
+  async record(wallet, name, active, accountId, review, result) {
     const receipt = result instanceof Map ? Object.fromEntries(result) : result
     check(receipt.policyHash === review.policyHash && receipt.expiryHeight === review.expiryHeight, 'Unexpected receipt')
     await verifyStored(wallet, receipt)
@@ -336,6 +354,8 @@ const zipSource = 'frost-zip2005'
 
 // A device confirms only the public descriptor. The share never enters a peer message.
 export class IronwoodVault {
+  #approved = new WeakSet()
+
   constructor(wasm, device, vaultId, mainnet) {
     check(vaultId instanceof Uint8Array && vaultId.length === 16 && typeof mainnet === 'boolean', 'Invalid vault identity')
     this.wasm = wasm
@@ -458,5 +478,111 @@ export class IronwoodVault {
       await wallet.matches_vault_account(source.accountId, source.ufvk, source.keySource), 'Unexpected source account')
     const original = this.wasm.Keyset.fvk_from_ufvk(source.ufvk)
     return intent.review_migration(pczt, original, unhex(descriptor.fvk), unhex(descriptor.fingerprint), 0)
+  }
+
+  async mixedAccount(wallet, fingerprint) {
+    const { accountId, descriptor } = await this.active(fingerprint)
+    check(!this.mainnet && (await this.balance(wallet, fingerprint)).active, 'Mixed payments require a synced testnet account')
+    return { accountId, fvk: unhex(descriptor.fvk) }
+  }
+
+  async notes(wallet, fingerprint) {
+    const { accountId, fvk } = await this.mixedAccount(wallet, fingerprint)
+    return wallet.mixed_vault_notes(accountId, fvk)
+  }
+
+  async mixedPayment(wallet, vault, fingerprint, selection, withWitnesses) {
+    const { accountId, fvk } = await this.mixedAccount(wallet, fingerprint)
+    const { inputs, nullifiers, targetHeight, pqAddress, pqZats, ironwoodReceiver, ironwoodZats } = selection
+    const validAmount = value => typeof value === 'bigint' && value >= 0n && value <= 2100000000000000n
+    check(isIndex(targetHeight) && typeof pqAddress === 'string' && validAmount(pqZats) && validAmount(ironwoodZats) &&
+      ironwoodReceiver instanceof Uint8Array && [0, 43].includes(ironwoodReceiver.length) &&
+      nullifiers.every(n => /^[0-9a-f]{64}$/.test(n)) && new Set(nullifiers).size === nullifiers.length &&
+      (inputs.length || nullifiers.length), 'Invalid payment selection')
+    const selected = nullifiers.length ? unhex(nullifiers.join('')) : new Uint8Array()
+    const funded = await this.device.funded(wallet, vault, inputs)
+    let payment = funded.with_ironwood(fvk, fingerprint)
+    if (withWitnesses && selected.length) payment = await wallet.add_mixed_vault_notes(accountId, payment, selected)
+    return { accountId, payment, selected, outputs: [pqAddress, pqZats, ironwoodReceiver, ironwoodZats] }
+  }
+
+  async quoteMixed(wallet, vault, fingerprint, selection) {
+    const spec = structuredClone(selection)
+    const { payment, outputs } = await this.mixedPayment(wallet, vault, fingerprint, spec, true)
+    try {
+      return payment.quote_fee(spec.targetHeight, ...outputs)
+    } finally {
+      payment.free()
+    }
+  }
+
+  async prepareMixed(wallet, vault, fingerprint, selection) {
+    const spec = structuredClone(selection)
+    const { accountId, payment, outputs } = await this.mixedPayment(wallet, vault, fingerprint, spec, true)
+    const proposal = payment.prepare(spec.targetHeight, ...outputs)
+    try {
+      check(proposal.fee() === spec.feeZats, 'Vault fee changed')
+      const request = proposal.pczt_bytes()
+      await wallet.verify_mixed_vault_payment(accountId, proposal, request)
+      return { proposal, request }
+    } catch (error) {
+      proposal.free()
+      throw error
+    }
+  }
+
+  // The selection comes from this device. A peer supplies only the request.
+  async reviewMixed(wallet, vault, fingerprint, selection, request, approve) {
+    const spec = structuredClone(selection)
+    request = request.slice()
+    const { accountId, payment, selected, outputs } = await this.mixedPayment(wallet, vault, fingerprint, spec, false)
+    const proposal = payment.review_request(request, spec.targetHeight, selected, ...outputs, spec.feeZats)
+    try {
+      check(spec.feeZats === proposal.fee(), 'Vault fee changed')
+      check(await approve({ ...spec, expiryHeight: proposal.expiry_height(), policyHash: hex(proposal.policy_hash()) }) === true,
+        'Payment not approved')
+      await wallet.verify_mixed_vault_payment(accountId, proposal, request)
+      this.#approved.add(proposal)
+      return proposal
+    } catch (error) {
+      proposal.free()
+      throw error
+    }
+  }
+
+  async signMixedBonsai(wallet, vault, fingerprint, proposal, request, phrase, passphrase) {
+    check(this.#approved.has(proposal), 'Payment not approved')
+    const { accountId } = await this.mixedAccount(wallet, fingerprint)
+    const key = vault.usage_key()
+    const policy = await this.device.storage.read('policy:' + key)
+    this.device.assertActive(vault, policy.value)
+    check(proposal.requires_bonsai() && proposal.own_slot() === this.device.slot &&
+      hex(proposal.policy_hash()) === policy.value.hash, 'Wrong vault signer')
+    await wallet.verify_mixed_vault_payment(accountId, proposal, request)
+    return this.device.signWithStore(key, policy, proposal, request, proposal.fee(), phrase, passphrase)
+  }
+
+  async mixedSigner(proposal, file, password, fingerprint, sessionId, slots) {
+    check(this.#approved.has(proposal) && proposal.nullifiers().length > 0, 'No approved Ironwood spend')
+    return this.verify(file, password, fingerprint, share => {
+      const key = share.key_package()
+      try {
+        return proposal.signer(sessionId, slots, key)
+      } finally {
+        key.fill(0)
+      }
+    })
+  }
+
+  async stageMixed(wallet, vault, fingerprint, proposal, request, frost, replies) {
+    const { accountId } = await this.mixedAccount(wallet, fingerprint)
+    const name = 'policy:' + vault.usage_key()
+    const active = await this.device.storage.read(name)
+    this.device.assertActive(vault, active.value)
+    const review = { policyHash: hex(proposal.policy_hash()), expiryHeight: proposal.expiry_height() }
+    check(review.policyHash === active.value.hash && proposal.own_slot() === this.device.slot &&
+      replies.length === (proposal.requires_bonsai() ? this.device.threshold : 0), 'Unexpected mixed payment')
+    const result = await wallet.store_mixed_vault_payment(accountId, proposal, request, frost, ...replies)
+    return this.device.record(wallet, name, active, accountId, review, result)
   }
 }

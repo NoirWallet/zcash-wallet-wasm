@@ -15,7 +15,7 @@ use zakura_bonsai_protocol::memo::MemoBytes;
 #[wasm_bindgen]
 pub struct MixedVaultPayment {
     payment: BonsaiVaultPayment,
-    fvk: [u8; 96],
+    pub(crate) fvk: [u8; 96],
     notes: Vec<(Note, MerklePath)>,
     anchor: Option<Anchor>,
 }
@@ -26,6 +26,7 @@ pub struct MixedVaultProposal {
     pub(crate) authorization: Authorization,
     pub(crate) nullifiers: Vec<[u8; 32]>,
     coordinator: bool,
+    ironwood_output: Option<(usize, [u8; 43], u64)>,
     coins: Vec<zakura_bonsai_primitives::transaction::v7::PqTxOut>,
 }
 
@@ -82,44 +83,16 @@ impl MixedVaultPayment {
         Ok(nf.to_bytes().to_vec())
     }
 
+    pub fn quote_fee(&self, target: u32, pq_address: &str, pq_amount: u64, ironwood_address: &[u8], ironwood_amount: u64) -> Result<u64, Error> {
+        let intent = Intent::new(target, pq_address, pq_amount, ironwood_address, ironwood_amount)?;
+        self.builder(target, &intent)?.get_fee(&pq_fee_rule(target)).map(u64::from).map_err(rejected)
+    }
+
     /// Specify each output explicitly. An empty destination and zero value omit that pool's output.
     pub fn prepare(self, target: u32, pq_address: &str, pq_amount: u64, ironwood_address: &[u8], ironwood_amount: u64) -> Result<MixedVaultProposal, Error> {
         let intent = Intent::new(target, pq_address, pq_amount, ironwood_address, ironwood_amount)?;
-        let mut builder = Builder::new(
-            TEST_NETWORK,
-            target.into(),
-            BuildConfig::Standard {
-                sapling_anchor: None,
-                orchard_anchor: None,
-                ironwood_anchor: Some(self.anchor.unwrap_or_else(Anchor::empty_tree)),
-                orchard_padding: BundlePadding::DEFAULT,
-                ironwood_padding: BundlePadding::DEFAULT,
-            },
-        )
-        .with_expiry_height(intent.expiry.into());
-        for (tx, output, index) in &self.payment.inputs {
-            builder
-                .add_transparent_pq_threshold_input::<Infallible>(
-                    &self.payment.vault.script(index.index())?,
-                    OutPoint::new(*tx.txid().as_ref(), *output),
-                    spent_output(tx, *output)?,
-                )
-                .map_err(rejected)?;
-        }
+        let builder = self.builder(target, &intent)?;
         let fvk = FullViewingKey::from_bytes(&self.fvk).ok_or_else(invalid)?;
-        for (note, path) in &self.notes {
-            builder.add_ironwood_spend::<Infallible>(fvk.clone(), *note, path.clone()).map_err(rejected)?;
-        }
-        if let Some((address, amount)) = intent.pq {
-            builder
-                .add_transparent_pq_output::<Infallible>(ParameterSet::Bonsai, &address, amount)
-                .map_err(rejected)?;
-        }
-        if let Some((address, amount)) = intent.ironwood {
-            builder
-                .add_ironwood_output::<Infallible>(None, address, amount, MemoBytes::empty())
-                .map_err(rejected)?;
-        }
         let rule = pq_fee_rule(target);
         let fee = u64::from(builder.get_fee(&rule).map_err(rejected)?);
         let parts = builder.build_for_pczt(UnwrapErr(SysRng), &rule).map_err(rejected)?.pczt_parts;
@@ -190,6 +163,45 @@ impl Intent {
 }
 
 impl MixedVaultPayment {
+    fn builder(&self, target: u32, intent: &Intent) -> Result<Builder<zakura_bonsai_protocol::consensus::TestNetwork, ()>, Error> {
+        let mut builder = Builder::new(
+            TEST_NETWORK,
+            target.into(),
+            BuildConfig::Standard {
+                sapling_anchor: None,
+                orchard_anchor: None,
+                ironwood_anchor: Some(self.anchor.unwrap_or_else(Anchor::empty_tree)),
+                orchard_padding: BundlePadding::DEFAULT,
+                ironwood_padding: BundlePadding::DEFAULT,
+            },
+        )
+        .with_expiry_height(intent.expiry.into());
+        for (tx, output, index) in &self.payment.inputs {
+            builder
+                .add_transparent_pq_threshold_input::<Infallible>(
+                    &self.payment.vault.script(index.index())?,
+                    OutPoint::new(*tx.txid().as_ref(), *output),
+                    spent_output(tx, *output)?,
+                )
+                .map_err(rejected)?;
+        }
+        let fvk = FullViewingKey::from_bytes(&self.fvk).ok_or_else(invalid)?;
+        for (note, path) in &self.notes {
+            builder.add_ironwood_spend::<Infallible>(fvk.clone(), *note, path.clone()).map_err(rejected)?;
+        }
+        if let Some((address, amount)) = intent.pq {
+            builder
+                .add_transparent_pq_output::<Infallible>(ParameterSet::Bonsai, &address, amount)
+                .map_err(rejected)?;
+        }
+        if let Some((address, amount)) = intent.ironwood {
+            builder
+                .add_ironwood_output::<Infallible>(None, address, amount, MemoBytes::empty())
+                .map_err(rejected)?;
+        }
+        Ok(builder)
+    }
+
     fn check(self, pczt: Pczt, intent: Intent, selected: &[u8], fee: u64, coordinator: bool) -> Result<MixedVaultProposal, Error> {
         let global = pczt.global();
         let pq = pczt.pq_transparent();
@@ -267,6 +279,7 @@ impl MixedVaultPayment {
         {
             return Err(invalid());
         }
+        let ironwood_output = outputs.iter().enumerate().find(|(_, o)| o.value != 0).map(|(i, o)| (i, o.recipient, o.value));
         let header = inner.pczt.global();
         let authorization = Authorization {
             account: self.fvk,
@@ -283,6 +296,7 @@ impl MixedVaultPayment {
             authorization,
             nullifiers: expected.into_iter().collect(),
             coordinator,
+            ironwood_output,
             coins,
         })
     }
@@ -291,6 +305,58 @@ impl MixedVaultPayment {
 impl MixedVaultProposal {
     pub fn authorization(&self) -> &Authorization {
         &self.authorization
+    }
+
+    /// Persist the exact counter transition before returning the PQ authorization.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub async fn sign_pczt_with_store(
+        self,
+        phrase: &str,
+        passphrase: &str,
+        request: &[u8],
+        approved_fee: u64,
+        stored: &[u8],
+        persist: impl AsyncFnOnce(&str, &[u8], &[u8]) -> bool,
+    ) -> Result<Vec<u8>, Error> {
+        if !self.requires_bonsai() {
+            return Err(invalid());
+        }
+        self.inner
+            .sign_pczt_with_store(phrase, passphrase, request, approved_fee, stored, persist)
+            .await
+    }
+
+    pub(crate) fn anchor(&self) -> Result<[u8; 32], Error> {
+        let field = self.inner.ironwood_field.as_deref().ok_or_else(invalid)?;
+        let (bundle, _) = pczt::orchard::Bundle::decode_ironwood_field(field).ok_or_else(invalid)?;
+        bundle.anchor().ok_or_else(invalid)
+    }
+
+    pub(crate) fn extract_spend(
+        self,
+        request: &[u8],
+        frost: &[u8],
+        first: Option<Vec<u8>>,
+        second: Option<Vec<u8>>,
+        third: Option<Vec<u8>>,
+    ) -> Result<super::store::VaultSpend, Error> {
+        use zcash_address::ZcashAddress;
+        use zcash_protocol::{PoolType, value::Zatoshis};
+        let mut outputs = Vec::new();
+        if let Some(pq) = self.inner.pczt.pq_transparent().outputs().first() {
+            let address = ZcashAddress::try_from_encoded(&super::review::address(pq)?)?;
+            outputs.push((0, PoolType::TRANSPARENT, address, Zatoshis::from_u64(u64::from(pq.txout().value()))?));
+        }
+        if let Some((index, raw, amount)) = self.ironwood_output {
+            let receiver = orchard::Address::from_raw_address_bytes(&raw).into_option().ok_or_else(invalid)?;
+            let ua = zcash_keys::address::UnifiedAddress::from_receivers(Some(receiver), None, None, None, None).ok_or_else(invalid)?;
+            let address = ZcashAddress::try_from_encoded(&ua.encode(&Network::TestNetwork))?;
+            outputs.push((index, PoolType::IRONWOOD, address, Zatoshis::from_u64(amount)?));
+        }
+        let policy = self.inner.vault.hash;
+        let fee = Zatoshis::from_u64(self.fee())?;
+        let raw = self.finalize(request, frost, first, second, third)?;
+        super::store::VaultSpend::from_raw(raw, policy, fee, outputs)
     }
 }
 
@@ -434,7 +500,7 @@ fn verify_final(raw: &[u8], coins: &[zakura_bonsai_primitives::transaction::v7::
 }
 
 #[cfg(test)]
-pub(in crate::bindgen::bonsai::multisig) fn exercise(alice: &BonsaiVault, carol: &BonsaiVault, raw: &[u8], recipient: &str) {
+pub(in crate::bindgen::bonsai::multisig) async fn exercise(alice: &BonsaiVault, carol: &BonsaiVault, raw: &[u8], recipient: &str) {
     use frost_vault_core::threshold;
     let dkg = threshold::run_dkg(2, 2, &mut rand_core::OsRng).unwrap();
     let group = dkg.group_verifying_key().unwrap();
@@ -456,25 +522,72 @@ pub(in crate::bindgen::bonsai::multisig) fn exercise(alice: &BonsaiVault, carol:
     let peer = review(1_378_000, &nf).unwrap();
     assert_eq!(peer.authorization.actions.len(), 1);
     assert_eq!(peer.authorization.actions[0].digest, proposal.authorization.actions[0].digest);
-    let action = &peer.authorization.actions[0];
-    let nonces: Vec<_> = dkg.key_packages.values().map(|key| threshold::commit(key, &mut rand_core::OsRng)).collect();
-    let commits = nonces.iter().map(|n| (n.identifier, n.commitments)).collect();
-    let shares = nonces
-        .iter()
-        .map(|n| {
-            (
-                n.identifier,
-                threshold::sign_with_alpha(&n.nonces, &dkg.key_packages[&n.identifier], &commits, &action.digest, &action.alpha).unwrap(),
-            )
-        })
-        .collect();
-    let frost = threshold::aggregate_with_alpha(&dkg.pubkeys, &commits, &action.digest, &action.alpha, &shares).unwrap();
+    let sign_frost = |action: &frost_vault_core::session::ActionAuthorization| {
+        let nonces: Vec<_> = dkg.key_packages.values().map(|key| threshold::commit(key, &mut rand_core::OsRng)).collect();
+        let commits = nonces.iter().map(|n| (n.identifier, n.commitments)).collect();
+        let shares = nonces
+            .iter()
+            .map(|n| {
+                (
+                    n.identifier,
+                    threshold::sign_with_alpha(&n.nonces, &dkg.key_packages[&n.identifier], &commits, &action.digest, &action.alpha).unwrap(),
+                )
+            })
+            .collect();
+        threshold::aggregate_with_alpha(&dkg.pubkeys, &commits, &action.digest, &action.alpha, &shares).unwrap()
+    };
+    let frost = sign_frost(&peer.authorization.actions[0]);
     let phrase = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
     let left = payment(alice)
         .review_request(&request, height, &nf, recipient, 1_378_000, &keys.raw_address, 300_000, fee)
         .unwrap();
-    let a = left.inner.sign_pczt(phrase, "a", &request, fee, &[1]).unwrap();
+    let mut stored = alice.initial_usage().unwrap();
+    let previous = stored.clone();
+    let a = left
+        .sign_pczt_with_store(phrase, "a", &request, fee, &previous, async |key, prior, next| {
+            assert_eq!(key, alice.usage_key());
+            assert_eq!(prior, stored);
+            stored = next.to_vec();
+            true
+        })
+        .await
+        .unwrap();
+    assert_ne!(stored, previous);
     let c = peer.inner.sign_pczt(phrase, "c", &request, fee, &[1]).unwrap();
-    let raw = proposal.finalize(&request, &frost, Some(a), Some(c), None).unwrap();
-    assert!(Transaction::read(&raw[..], BranchId::Nu8).unwrap().ironwood_bundle().is_some());
+    let missing = payment(alice).prepare(height, "", 0, &keys.raw_address, 978_000).unwrap();
+    let shield = missing.pczt_bytes().unwrap();
+    assert!(missing.authorization.actions.is_empty());
+    let shield_reply = |vault, pass: &str| {
+        payment(vault)
+            .review_request(&shield, height, &[], "", 0, &keys.raw_address, 978_000, 22_000)
+            .unwrap()
+            .inner
+            .sign_pczt(phrase, pass, &shield, 22_000, &[2])
+            .unwrap()
+    };
+    let first = shield_reply(alice, "a");
+    let second = shield_reply(carol, "c");
+    assert!(proposal.inner.replies(&first, &c, None).is_err());
+    missing.extract_spend(&shield, &[], Some(first), Some(second), None).unwrap();
+    proposal.extract_spend(&request, &frost, Some(a), Some(c), None).unwrap();
+
+    let unshield = || {
+        let mut p = alice
+            .payment(&alice.policy_hash())
+            .unwrap()
+            .with_ironwood(&keys.fvk, &keys.fingerprint)
+            .unwrap();
+        p.add_note(&keys.raw_address, 700_000, &[2; 32], &[1; 32], 0, &[0; 1024]).unwrap();
+        let fee = p.quote_fee(height, recipient, 1, &[], 0).unwrap();
+        assert_eq!(fee, 4_000);
+        p.prepare(height, recipient, 700_000 - fee, &[], 0).unwrap()
+    };
+    let unsigned = unshield();
+    assert!(!unsigned.requires_bonsai());
+    let request = unsigned.pczt_bytes().unwrap();
+    assert!(unsigned.finalize(&request, &[], None, None, None).is_err());
+    let payment = unshield();
+    let signature = sign_frost(&payment.authorization.actions[0]);
+    let request = payment.pczt_bytes().unwrap();
+    payment.extract_spend(&request, &signature, None, None, None).unwrap();
 }

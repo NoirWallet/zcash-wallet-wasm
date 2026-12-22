@@ -44,7 +44,7 @@ package-vault-host:
 	cp vault_host.mjs vault_storage.mjs $(VAULT_WASM_DIR)/
 	npm --prefix $(VAULT_WASM_DIR) pkg set 'files[]=vault_*.mjs'
 	node tests/check_wasm_imports.mjs $(VAULT_WASM_DIR)/zcash_wallet_wasm_bg.wasm
-	@for n in Dkg Coordinator Signer Keyset ShareBackup Canary Deposit Verification MessageSet SessionMarker EnvelopeCodec PcztTools NoiseXx Sealed RosterManifest BonsaiVault BonsaiVaultPayment BonsaiVaultProposal DeviceBackup VaultTransfer UrEncoder UrDecoder; do \
+	@for n in Dkg Coordinator Signer Keyset ShareBackup Canary Deposit Verification MessageSet SessionMarker EnvelopeCodec PcztTools NoiseXx Sealed RosterManifest BonsaiVault BonsaiVaultPayment BonsaiVaultProposal MixedVaultPayment MixedVaultProposal DeviceBackup VaultTransfer UrEncoder UrDecoder; do \
 		grep -q "class $$n" $(VAULT_WASM_DIR)/zcash_wallet_wasm.d.ts || { echo "missing vault export: $$n"; exit 1; }; \
 	done
 	@echo "vault exports present in $(VAULT_WASM_DIR)"
