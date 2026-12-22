@@ -7,6 +7,8 @@ edition = "2021"
 crate-type = ["lib", "staticlib", "cdylib"]
 
 [dependencies]
+zcash-wallet-wasm = { path = "../..", default-features = false, features = ["bonsai", "frost-vault"] }
+futures-executor = "0.3"
 rand_core = { version = "0.6", features = ["getrandom"] }
 uniffi = "0.29"
 thiserror = "2"
@@ -14,7 +16,7 @@ orchard = { version = "=0.17.0-pre.0", default-features = false }
 zcash_address = { path = "../../librustzcash/components/zcash_address", default-features = false }
 zcash_protocol = { version = "=0.12.0-pre.0", default-features = false }
 pczt = { version = "0.10", default-features = false, features = ["orchard", "sapling", "transparent", "signer"] }
-zeroize = "1"
+zeroize = { version = "1", features = ["derive"] }
 snow = { version = "0.9", default-features = false, features = ["default-resolver"] }
 vault-backup = { path = "../vault-backup" }
 aes-gcm = "0.10"
@@ -60,6 +62,9 @@ rand = { version = "0.10", features = ["sys_rng"] }
 pczt = { version = "0.10", default-features = false, features = ["std", "orchard", "signer", "io-finalizer", "zcp-builder"] }
 
 [patch.crates-io]
+zcash_address = { path = "../../librustzcash/components/zcash_address" }
+shardtree = { path = "../shardtree" }
+zcash_client_backend = { path = "../../librustzcash/zcash_client_backend" }
 pczt = { path = "../../librustzcash/pczt" }
 zcash_protocol = { path = "../../librustzcash/components/zcash_protocol" }
 zcash_transparent = { path = "../../librustzcash/zcash_transparent" }

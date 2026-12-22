@@ -27,8 +27,7 @@ import sys
 
 path = sys.argv[1]
 text = open(path).read()
-addition = """zcash_client_backend = { path = "../../librustzcash/zcash_client_backend" }
-zcash_client_sqlite = { path = "../../librustzcash/zcash_client_sqlite" }
+addition = """zcash_client_sqlite = { path = "../../librustzcash/zcash_client_sqlite" }
 voting-crypto-deps = { path = "../../zcash_voting/browser-deps/voting-crypto-deps" }
 """
 anchor = 'zcash_keys = { path = "../../librustzcash/zcash_keys" }\n'

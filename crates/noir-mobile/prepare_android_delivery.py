@@ -134,11 +134,17 @@ def package(args):
         "bindgen_host_target": args.host,
         "panic": "unwind",
         "host_uniffi_baseline": args.abi_status,
+        "requires_bundled_kotlin": args.paired == "true",
         "android_runtime": "pending",
         "kotlin_sha256": binding_hash,
     }
     (args.bundle / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
-    if args.abi_status == "fail":
+    if args.paired == "true":
+        verdict = (
+            "**Install the bundled Kotlin binding and both native libraries together.** "
+            f"Legacy binding check: {args.abi_status}. Android integration remains pending."
+        )
+    elif args.abi_status == "fail":
         verdict = "**Incompatible with the existing Android binding.** This ZIP contains diagnostic candidates."
     else:
         verdict = "**Host UniFFI baseline passed.** Android integration remains pending."
@@ -195,6 +201,7 @@ def main():
     package_parser.add_argument("abi_status", choices=("pass", "fail"))
     package_parser.add_argument("commands", type=Path)
     package_parser.add_argument("notes")
+    package_parser.add_argument("paired", choices=("true", "false"), nargs="?", default="false")
     args = parser.parse_args()
     try:
         if args.action == "check-files":

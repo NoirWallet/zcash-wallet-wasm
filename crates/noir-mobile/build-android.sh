@@ -2,8 +2,13 @@
 set -euo pipefail
 
 # Build Android signer libraries and generate their Kotlin bindings from the same source.
+paired=false
+if [[ ${1:-} == --paired-bindings ]]; then
+    paired=true
+    shift
+fi
 if [[ $# -gt 1 ]]; then
-    echo "Usage: $0 [validation-notes.md]" >&2
+    echo "Usage: $0 [--paired-bindings] [validation-notes.md]" >&2
     exit 2
 fi
 notes=${1:-}
@@ -15,7 +20,7 @@ cd "$(dirname "$0")"
 
 fail() { echo "$*" >&2; exit 1; }
 
-rust=1.90.0
+rust=nightly-2026-10-20
 ndk_version=28.2.13676358
 api=31
 targets=(aarch64-linux-android x86_64-linux-android)
@@ -103,6 +108,7 @@ run "${cargo[@]}" run --locked --release --no-default-features --features bindge
     generate --library "$host_lib" --language kotlin --no-format --out-dir "$bundle/kotlin"
 
 run python3 prepare_android_delivery.py check-files "$bundle" "$bin/llvm-readelf" "$api"
+run python3 check_android_uniffi_abi.py "$bundle/kotlin/uniffi/noir_core/noir_core.kt" "$host_lib"
 abi_status=pass
 if ! run python3 check_android_uniffi_abi.py android-uniffi-baseline.json "$host_lib"; then
     abi_status=fail
@@ -115,12 +121,14 @@ fi
 dirty=false
 [[ -z "$worktree" ]] || dirty=true
 python3 prepare_android_delivery.py package "$bundle" "$commit" "$dirty" "$lock_hash" \
-    "$rust" "$ndk_version" "$api" "$host" "$abi_status" "$stage/commands" "$notes"
+    "$rust" "$ndk_version" "$api" "$host" "$abi_status" "$stage/commands" "$notes" "$paired"
 suffix=
-if [[ "$abi_status" == fail ]]; then
+if [[ "$paired" == true ]]; then
+    suffix=-paired
+elif [[ "$abi_status" == fail ]]; then
     suffix=-incompatible
 fi
 zip="$out/noir-core-android-$commit$suffix.zip"
 mv "$stage/noir-core-android.zip" "$zip"
 printf 'Wrote %s\n' "$zip"
-[[ "$abi_status" == pass ]]
+[[ "$abi_status" == pass || "$paired" == true ]]

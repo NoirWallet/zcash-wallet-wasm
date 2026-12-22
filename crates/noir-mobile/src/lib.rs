@@ -1,16 +1,18 @@
 //! Rust core of the NoirWallet mobile signer, exposed to Swift and Kotlin through UniFFI.
 //!
-//! This library does not implement the protocol; it is a thin wrapper over the three crates the extension uses:
+//! This library wraps the protocol implementations shared with the extension:
 //! - `frost-vault-core`: envelope, DKG rounds (round 2 sealed with Noise), signing session state, share backup,
 //!   session markers
 //! - `vault-keyset`: `ak + qsk` -> FVK / address / fingerprint
-//! - `pczt-signer-core`: transaction gate (Ironwood V6), sighash recomputation, `rk` checks
+//! - `pczt-signer-core`: transaction gate, sighash recomputation, `rk` checks
+//! - `zcash-wallet-wasm`: ZIP 48 policy and PCZT v3 transaction review and signing
 //!
 //! Convention: everything crossing the FFI boundary is bytes. Participants are identified by **slot (from 0)**;
 //! the FROST identifier is slot + 1 and is derived inside the crate.
 //! The phone is only ever a Signer, never a Coordinator, so there is no aggregation or broadcast interface.
 
 mod backup;
+mod bonsai;
 mod ceremony;
 mod display;
 mod dkg_session;
@@ -28,6 +30,7 @@ mod signer;
 mod zeroizing_alloc;
 
 pub use backup::*;
+pub use bonsai::*;
 pub use ceremony::*;
 pub use display::*;
 pub use dkg_session::*;

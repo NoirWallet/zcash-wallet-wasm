@@ -132,6 +132,94 @@ fn zip2005_restored_device_signs_with_the_surviving_device() {
     sign_and_verify_ironwood(&c, &key.fvk, 2, 2, &[0, 1], Some(&peer.keyset.raw_address));
 }
 
+#[test]
+fn mobile_mixed_approval_binds_both_signers_and_consumes_each_once() {
+    use zcash_wallet_wasm::bindgen::bonsai::multisig::BonsaiVault as Policy;
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Clone)]
+    struct Store(String, Arc<Mutex<Vec<u8>>>);
+    impl BonsaiUsageStore for Store {
+        fn replace(&self, key: String, expected: Vec<u8>, replacement: Vec<u8>) -> bool {
+            let mut value = self.1.lock().unwrap();
+            if key != self.0 || *value != expected {
+                return false;
+            }
+            *value = replacement;
+            true
+        }
+    }
+
+    let credentials = |slot: usize| BonsaiCredentials {
+        phrase: "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about".into(),
+        passphrase: ["a", "b", "c"][slot].into(),
+    };
+    let c = run_ceremony(3, 2);
+    let keys = keyset_derive_zip2005(c.ak.clone(), keyset_generate_zip2005_sk(), VaultNetwork::Testnet, 0).unwrap().keyset;
+    let batches = (0..3).map(|i| bonsai_export_batch(credentials(i), 0, 0, 2).unwrap()).collect();
+    let policy = BonsaiVault::from_batches(credentials(0), 2, 0, batches).unwrap().info().unwrap();
+    let coordinator = Policy::restore("test", &credentials(0).phrase, "a", 0, &policy.policy, &policy.policy_hash).unwrap();
+    let recipient = coordinator.address(1, &policy.policy_hash).unwrap();
+    let funding = hex::decode(include_str!("../fixtures/bonsai_funding.hex").trim()).unwrap();
+    let mut payment = coordinator.payment(&policy.policy_hash).unwrap();
+    payment.add_input(&funding, 0, 0).unwrap();
+    let mut mixed = payment.with_ironwood(&keys.fvk, &keys.fingerprint).unwrap();
+    let nf = mixed.add_note(&keys.raw_address, 700_000, &[2; 32], &[1; 32], 0, &[0; 1024]).unwrap();
+    let height = 4_726_201;
+    let proposal = mixed.prepare(height, &recipient, 1_378_000, &keys.raw_address, 300_000).unwrap();
+    let request = || BonsaiRequest {
+        pczt: proposal.pczt_bytes().unwrap(),
+        confirmed_hash: policy.policy_hash.clone(),
+        target_height: height,
+        tip_height: height - 1,
+        inputs: vec![BonsaiFunding { transaction: funding.clone(), output_index: 0, address_index: 0 }],
+    };
+    let intent = |anchor| BonsaiIntent::Mixed {
+        fvk: keys.fvk.clone(), fingerprint: keys.fingerprint.clone(), nullifiers: vec![nf.clone()], anchor: Some(anchor),
+        pq_address: recipient.clone(), pq_amount: 1_378_000, ironwood_receiver: keys.raw_address.clone(),
+        ironwood_amount: 300_000, fee: proposal.fee(),
+    };
+    let mut phones = BTreeMap::new();
+    let mut replies = Vec::new();
+    for slot in [0u8, 2] {
+        let creds = || credentials(slot.into());
+        let vault = BonsaiVault::restore(creds(), slot, policy.policy.clone(), policy.policy_hash.clone()).unwrap();
+        assert!(vault.review(request(), intent(vec![0; 32])).is_err());
+        let review = || vault.review(request(), intent(proposal.anchor().unwrap().to_vec())).unwrap();
+        let approval = review();
+        let summary = approval.summary();
+        assert!(summary.requires_bonsai && summary.requires_frost);
+        let start = || approval.frost_signer(SESSION.to_vec(), vec![0, 2], c.devices[slot as usize].key_package.clone());
+        phones.insert(slot, start().unwrap());
+        assert!(start().is_err());
+        let initial = vault.initial_usage().unwrap();
+        let store = Store(vault.info().unwrap().usage_key, Arc::new(Mutex::new(initial.clone())));
+        replies.push(approval.sign_pq(creds(), initial.clone(), Box::new(store.clone())).unwrap());
+        let next = store.1.lock().unwrap().clone();
+        assert_ne!(initial, next);
+        assert!(approval.sign_pq(creds(), next, Box::new(store.clone())).is_err());
+        assert!(review().sign_pq(creds(), initial, Box::new(store)).is_err());
+    }
+    let cfg = SessionConfig::for_roster(SESSION, 3, 2, vec![0, 2]).unwrap();
+    let public = PublicKeyPackage::deserialize(&c.public_key_package).unwrap();
+    let mut session = CoordinatorSession::new_bound(cfg, public, proposal.authorization().clone()).unwrap();
+    for env in session.init().unwrap() {
+        let reply = phones[&env.recipient].init(env.encode()).unwrap();
+        session.on_commitments(&Envelope::decode(&reply).unwrap()).unwrap();
+    }
+    session.prepare_bound_payload().unwrap();
+    for env in session.payloads().unwrap() {
+        let phone = &phones[&env.recipient];
+        phone.bound_payload(env.encode()).unwrap();
+        phone.approve().unwrap();
+        session.on_share(&Envelope::decode(&phone.share().unwrap()).unwrap()).unwrap();
+    }
+    let signatures = session.aggregate().unwrap();
+    let action = &proposal.authorization().actions[0];
+    threshold::verify_with_group_key_and_alpha(&c.ak.try_into().unwrap(), &action.alpha, &action.digest, &signatures[0]).unwrap();
+    assert_ne!(replies[0], replies[1]);
+}
+
 fn sign_and_verify_ironwood(c: &Ceremony, fvk: &[u8], participants: u16, threshold: u16, chosen: &[u8], confirmed_receiver: Option<&[u8]>) {
     let pczt = build_pczt(fvk, orchard::ValuePool::Ironwood);
     let pczt_bytes = pczt.clone().serialize().unwrap();

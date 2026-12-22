@@ -110,6 +110,22 @@ struct Inner {
     key_package: KeyPackage,
 }
 
+impl SignerSession {
+    pub(crate) fn bound(
+        cfg: frost_vault_core::session::SessionConfig,
+        my_slot: u8,
+        key_package: Vec<u8>,
+        authorization: frost_vault_core::session::Authorization,
+    ) -> Result<Self, NoirError> {
+        let key_package = zeroize::Zeroizing::new(key_package);
+        let key_package = KeyPackage::deserialize(&key_package).map_err(proto)?;
+        let session = CoreSession::new_bound(cfg, my_slot, &key_package, authorization).map_err(proto)?;
+        Ok(Self {
+            inner: Mutex::new(Inner { session, key_package }),
+        })
+    }
+}
+
 #[uniffi::export]
 impl SignerSession {
     /// Verify the selected notes, outputs, fees and signing key before committing any nonce.
@@ -125,15 +141,10 @@ impl SignerSession {
         pczt: Vec<u8>,
         intent: VaultTransferIntent,
     ) -> Result<Self, NoirError> {
-        let key_package = zeroize::Zeroizing::new(key_package);
-        let key_package = KeyPackage::deserialize(&key_package).map_err(proto)?;
         let cfg = frost_vault_core::session::SessionConfig::for_roster(session_id16(&session_id)?, participants, threshold, signers).map_err(proto)?;
         let pczt = pczt::Pczt::parse(&pczt).map_err(proto)?;
         let review = pczt_signer_core::review_transfer(&pczt, &fixed(source_fvk)?, &intent.try_into()?).map_err(proto)?;
-        let session = CoreSession::new_bound(cfg, my_slot, &key_package, review.authorization().clone()).map_err(proto)?;
-        Ok(Self {
-            inner: Mutex::new(Inner { session, key_package }),
-        })
+        Self::bound(cfg, my_slot, key_package, review.authorization().clone())
     }
 
     /// `my_slot` is this device's slot in the roster (from 0); `participants` is the roster size.

@@ -20,15 +20,14 @@ rm -rf "$WORK"
 cp -R "$SOURCE" "$WORK"
 trap 'rm -rf "$WORK"' EXIT
 
-# The merged graph adds three patch entries the standalone manifest does not carry; without them the
+# The merged graph adds two patch entries the standalone manifest does not carry; without them the
 # merged lock does not resolve.
 python3 - "$WORK/Cargo.toml" <<'PY'
 import sys
 
 path = sys.argv[1]
 text = open(path).read()
-addition = """zcash_client_backend = { path = "../../librustzcash/zcash_client_backend" }
-zcash_client_sqlite = { path = "../../librustzcash/zcash_client_sqlite" }
+addition = """zcash_client_sqlite = { path = "../../librustzcash/zcash_client_sqlite" }
 voting-crypto-deps = { path = "../../zcash_voting/browser-deps/voting-crypto-deps" }
 """
 anchor = 'zcash_keys = { path = "../../librustzcash/zcash_keys" }\n'
@@ -40,8 +39,7 @@ cp Cargo.lock "$WORK/Cargo.lock"
 rm -f "$WORK/Cargo.lock.orig"
 
 echo "signer tests with the merged lock and $TOOLCHAIN, target $TARGET"
-# The signer's toolchain file pins 1.90.0, which cannot build the merged graph (it needs 1.97), so the
-# repository nightly is selected explicitly. `--locked` cannot be used: adding the patch entries makes
+# Use the same nightly for both libraries. `--locked` cannot be used: adding the patch entries makes
 # cargo re-resolve a few packages, and the report below is what shows whether that mattered.
 RUSTUP_TOOLCHAIN=$TOOLCHAIN cargo test --release --offline --target "$TARGET" --manifest-path "$WORK/Cargo.toml"
 

@@ -81,7 +81,11 @@ pub(super) fn address(output: &zakura_bonsai_primitives::transaction::pq::pczt::
 }
 
 impl BonsaiVaultProposal {
-    pub(super) fn check_request(&self, request: &[u8]) -> Result<(), Error> {
+    pub fn expiry_height(&self) -> u32 {
+        self.pczt.global().expiry_height()
+    }
+
+    pub fn check_request(&self, request: &[u8]) -> Result<(), Error> {
         if self.pczt_bytes()? != request {
             return Err(Error::BonsaiQuoteChanged);
         }

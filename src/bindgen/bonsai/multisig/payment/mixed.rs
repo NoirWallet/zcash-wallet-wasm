@@ -326,7 +326,7 @@ impl MixedVaultProposal {
             .await
     }
 
-    pub(crate) fn anchor(&self) -> Result<[u8; 32], Error> {
+    pub fn anchor(&self) -> Result<[u8; 32], Error> {
         let field = self.inner.ironwood_field.as_deref().ok_or_else(invalid)?;
         let (bundle, _) = pczt::orchard::Bundle::decode_ironwood_field(field).ok_or_else(invalid)?;
         bundle.anchor().ok_or_else(invalid)

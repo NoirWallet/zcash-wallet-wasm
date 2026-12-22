@@ -1,4 +1,5 @@
 import { test, expect } from '@playwright/test'
+import { readFileSync } from 'node:fs'
 
 test.beforeEach(async ({ page }) => {
   await page.goto('/' + process.env.VAULT_WASM_DIR + '/vault_host.mjs')
@@ -187,7 +188,7 @@ test('authenticated batches, concurrent address issuance and device replacement'
 })
 
 test('a device returns a valid PCZT reply only after its signing counter commits', async ({ page }) => {
-  const result = await page.evaluate(async () => {
+  const result = await page.evaluate(async fundingHex => {
     const { wasm: { BonsaiVault }, device, fails, roster, hex } = window.vault
     const { VaultDevice } = await import('./vault_host.mjs')
     const phrase = 'abandon '.repeat(11) + 'about'
@@ -195,7 +196,7 @@ test('a device returns a valid PCZT reply only after its signing counter commits
     const keys = [...roster, crypto.getRandomValues(new Uint8Array(32))]
     // Synthetic V7 funding transaction from the native two-input vault fixture.
     const txid = '1315781733e57761325ff435681031b4eef2e5a8ea0712375073c703ad8a2343'
-    const funding = Uint8Array.from('0700008020a387879230e142c21d48000001000084000001090909090909090909090909090909090909090909090909090909090909090900000000ffffffff0240420f000000000000016fc66b90d580ad9d5d662b69b9bd938547f50ed27c2e4bb214ce267ee131d65740420f000000000000016932461e69fc8f1976e7f41265373cd67132a11438830a6347212931c06206200000000001000003010000'.match(/../g), s => parseInt(s, 16))
+    const funding = Uint8Array.from(fundingHex.match(/../g), s => parseInt(s, 16))
     const wallet = {
       bonsai_status: () => 'ready',
       bonsai_vault_funding: () => funding,
@@ -232,7 +233,7 @@ test('a device returns a valid PCZT reply only after its signing counter commits
       if (updated.revision !== 2 || updated.value === previous) return false
     }
     return coordinator.finalize_pczt(...replies).length > unsigned.length
-  })
+  }, readFileSync(new URL('../crates/noir-mobile/fixtures/bonsai_funding.hex', import.meta.url), 'utf8').trim())
   expect(result).toBe(true)
 })
 

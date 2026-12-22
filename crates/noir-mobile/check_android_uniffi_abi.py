@@ -1,13 +1,26 @@
 import ctypes
 import json
 from pathlib import Path
+import re
 import sys
+
+
+def binding_contract(path):
+    text = path.read_text(encoding="utf-8")
+    version = re.search(r"\bbindings_contract_version = (\d+)", text)
+    names = set(re.findall(r"\b(uniffi_noir_core_checksum_\w+)\(", text))
+    pairs = re.findall(r"\b(uniffi_noir_core_checksum_\w+)\(\) != (\d+)(?:\.toShort\(\))?\)", text)
+    checksums = {name: int(value) for name, value in pairs}
+    if not version or not names or names != checksums.keys() or len(pairs) != len(names):
+        raise ValueError(f"Incomplete UniFFI contract in {path}")
+    return {"contract_version": int(version[1]), "checksums": checksums}
 
 
 def main():
     if len(sys.argv) != 3:
-        raise SystemExit("usage: check_android_uniffi_abi.py BASELINE_JSON HOST_LIBRARY")
-    baseline = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+        raise SystemExit("usage: check_android_uniffi_abi.py BASELINE_JSON_OR_BINDING HOST_LIBRARY")
+    path = Path(sys.argv[1])
+    baseline = binding_contract(path) if path.suffix in (".swift", ".kt") else json.loads(path.read_text(encoding="utf-8"))
     lib = ctypes.CDLL(str(Path(sys.argv[2]).resolve()))
     problems = []
     try:
