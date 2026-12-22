@@ -1,12 +1,12 @@
 import { test, expect } from '@playwright/test'
 
 test.beforeEach(async ({ page }) => {
-  await page.goto('/vault_host.mjs')
+  await page.goto('/' + process.env.VAULT_WASM_DIR + '/vault_host.mjs')
   await page.evaluate(async dir => {
     const wasm = await import('/' + dir + '/zcash_wallet_wasm.js')
     await wasm.default()
-    const { VaultStorage, walletCodec } = await import('/vault_storage.mjs')
-    const { VaultDevice, hex } = await import('/vault_host.mjs')
+    const { VaultStorage, walletCodec } = await import('/' + dir + '/vault_storage.mjs')
+    const { VaultDevice, IronwoodVault, hex } = await import('/' + dir + '/vault_host.mjs')
     const key = await crypto.subtle.generateKey({ name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt'])
     const codec = walletCodec(key)
     const { NoiseXx } = wasm
@@ -28,7 +28,7 @@ test.beforeEach(async ({ page }) => {
       try { await fn() } catch { return true }
       return false
     }
-    window.vault = { wasm, device, message, codec, fails, hex, roster, channels, connect }
+    window.vault = { wasm, IronwoodVault, device, message, codec, fails, hex, roster, channels, connect }
   }, process.env.VAULT_WASM_DIR)
 })
 
@@ -59,8 +59,7 @@ test('multipart Noise transfer resumes on a fresh channel pinned to the same pee
 
 test('Ironwood activation requires both verified files and keeps the old account separate', async ({ page }) => {
   const result = await page.evaluate(async () => {
-    const { wasm, device, message, fails } = window.vault
-    const { IronwoodVault } = await import('/vault_host.mjs')
+    const { wasm, IronwoodVault, device, message, fails } = window.vault
     const id = crypto.getRandomValues(new Uint8Array(16))
     const peers = [0, 1].map(i => new wasm.Dkg(2, 2, i, id))
     const broadcasts = new wasm.MessageSet()
@@ -142,6 +141,56 @@ test('authenticated batches, concurrent address issuance and device replacement'
   })
   expect(result).toEqual({ refused: true, conflict: true, atomic: true, stopped: true, invalid: true,
     replay: true, same: true, index: 1 })
+})
+
+test('a device returns a valid PCZT reply only after its signing counter commits', async ({ page }) => {
+  const result = await page.evaluate(async () => {
+    const { wasm: { BonsaiVault }, device, fails, roster, hex } = window.vault
+    const { VaultDevice } = await import('./vault_host.mjs')
+    const phrase = 'abandon '.repeat(11) + 'about'
+    const batches = ['a', 'b', 'c'].map(p => BonsaiVault.export_batch('test', phrase, p, 0, 0, 2))
+    const keys = [...roster, crypto.getRandomValues(new Uint8Array(32))]
+    // Synthetic V7 funding transaction from the native two-input vault fixture.
+    const txid = '1315781733e57761325ff435681031b4eef2e5a8ea0712375073c703ad8a2343'
+    const funding = Uint8Array.from('0700008020a387879230e142c21d48000001000084000001090909090909090909090909090909090909090909090909090909090909090900000000ffffffff0240420f000000000000016fc66b90d580ad9d5d662b69b9bd938547f50ed27c2e4bb214ce267ee131d65740420f000000000000016932461e69fc8f1976e7f41265373cd67132a11438830a6347212931c06206200000000001000003010000'.match(/../g), s => parseInt(s, 16))
+    const wallet = {
+      bonsai_status: () => 'ready',
+      bonsai_vault_funding: () => funding,
+      verify_bonsai_vault_payment: () => 4726200,
+    }
+    const inputs = [0, 1].map(i => ({ txid, addressIndex: i, outputIndex: i }))
+    let recipient, unsigned, coordinator
+    const replies = []
+    for (const [slot, pass] of ['a', 'b'].entries()) {
+      const vault = BonsaiVault.from_batches('test', phrase, pass, 2, slot, ...batches)
+      const storage = (await device('counter-' + slot, slot)).storage
+      const signer = new VaultDevice(storage, keys, slot, 2)
+      const usage = 'usage:' + vault.usage_key()
+      const previous = btoa(String.fromCharCode(...vault.initial_usage()))
+      await storage.commit({
+        ['policy:' + vault.usage_key()]: { revision: 0, value: { keys: signer.keys, threshold: 2,
+          slot, hash: hex(vault.policy_hash()), issued: 1 } },
+        [usage]: { revision: 0, value: previous },
+      })
+      recipient ??= vault.address(0, vault.policy_hash())
+      const rebuild = () => signer.prepare(wallet, vault, inputs, 4726201, { recipient, amountZats: 1500000n, changeIndex: 1 })
+      coordinator ??= await rebuild()
+      unsigned ??= coordinator.pczt_bytes()
+      const sign = async () => signer.sign(wallet, vault, await rebuild(), unsigned, () => true, phrase, pass)
+      if (!slot) {
+        const commit = storage.commit
+        storage.commit = async () => { throw new Error('Disk full') }
+        const refused = await fails(sign)
+        storage.commit = commit
+        if (!refused || (await storage.read(usage)).revision !== 1) return false
+      }
+      replies.push(await sign())
+      const updated = await storage.read(usage)
+      if (updated.revision !== 2 || updated.value === previous) return false
+    }
+    return coordinator.finalize_pczt(...replies).length > unsigned.length
+  })
+  expect(result).toBe(true)
 })
 
 test('interrupted submission is never automatically replayed or cleared by a later rejection', async ({ page }) => {

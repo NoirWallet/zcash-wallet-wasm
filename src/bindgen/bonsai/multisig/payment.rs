@@ -102,9 +102,26 @@ impl BonsaiVaultPayment {
 
     /// Supply the locally approved destination and value. Change must belong to this policy.
     pub fn prepare(self, target_height: u32, recipient: &str, amount: u64, change_index: Option<u32>) -> Result<BonsaiVaultProposal, Error> {
+        self.build(target_height, recipient, Some(amount), change_index)
+    }
+
+    /// Transfer every selected input to a confirmed replacement policy without change.
+    pub fn sweep(self, target_height: u32, replacement: &BonsaiVault, confirmed_hash: &[u8], index: u32) -> Result<BonsaiVaultProposal, Error> {
+        let target = replacement.commitment(index)?;
+        if replacement.hash == self.vault.hash ||
+            self.inputs.iter().any(|(_, _, source)| self.vault.commitment(source.index()).is_ok_and(|old| old == target)) {
+            return Err(invalid());
+        }
+        let recipient = replacement.address(index, confirmed_hash)?;
+        self.build(target_height, &recipient, None, None)
+    }
+}
+
+impl BonsaiVaultPayment {
+    fn build(self, target_height: u32, recipient: &str, amount: Option<u64>, change_index: Option<u32>) -> Result<BonsaiVaultProposal, Error> {
         let target = BlockHeight::from_u32(target_height);
         if self.inputs.is_empty()
-            || amount == 0
+            || amount == Some(0)
             || target_height == 0
             || !TEST_NETWORK.is_nu_active(NetworkUpgrade::Nu8, target)
             || BranchId::for_height(&TEST_NETWORK, target) != BranchId::Nu8
@@ -113,7 +130,6 @@ impl BonsaiVaultPayment {
         }
         let expiry = target_height.checked_add(NU8_DEFAULT_TX_EXPIRY_DELTA).ok_or_else(invalid)?;
         let recipient = parse_receiver(Network::TestNetwork, recipient)?.receiver;
-        let amount = Zatoshis::from_u64(amount).map_err(rejected)?;
         let mut builder = Builder::new(
             TEST_NETWORK,
             target,
@@ -138,10 +154,18 @@ impl BonsaiVaultPayment {
             funding.push(tx);
             indices.push(index);
         }
+        let rule = pq_fee_rule(target_height);
+        let amount = match amount {
+            Some(value) => Zatoshis::from_u64(value).map_err(rejected)?,
+            None => {
+                // PQ input size dominates one output. Recheck the final fee below.
+                let fee = builder.get_fee(&rule).map_err(rejected)?;
+                (total - fee).filter(|value| u64::from(*value) >= 57).ok_or_else(invalid)?
+            }
+        };
         builder
             .add_transparent_pq_output::<Infallible>(ParameterSet::Bonsai, recipient.commitment(), amount)
             .map_err(rejected)?;
-        let rule = pq_fee_rule(target_height);
         let fee = builder.get_fee(&rule).map_err(rejected)?;
         let change = (total - amount).and_then(|rest| rest - fee).ok_or_else(invalid)?;
         match change_index {

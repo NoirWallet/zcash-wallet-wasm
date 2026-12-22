@@ -34,14 +34,20 @@ build-frost-wasm:
 	node tests/check_wasm_imports.mjs pkg-frost/zcash_wallet_wasm_bg.wasm
 
 # Combined wallet with both vault engines.
+VAULT_WASM_DIR ?= pkg-all
 build-all-wasm:
-	wasm-pack build --target web --release --out-dir pkg-all --features wasm-parallel,voting,frost-vault,bonsai -Z build-std=panic_abort,std --locked
-	cp vault_host.mjs vault_storage.mjs pkg-all/
-	node tests/check_wasm_imports.mjs pkg-all/zcash_wallet_wasm_bg.wasm
-	@for n in Dkg Coordinator Signer Keyset ShareBackup Canary Deposit Verification MessageSet SessionMarker EnvelopeCodec PcztTools NoiseXx Sealed RosterManifest BonsaiVault BonsaiVaultPayment BonsaiVaultProposal; do \
-		grep -q "class $$n" pkg-all/zcash_wallet_wasm.d.ts || { echo "missing vault export: $$n"; exit 1; }; \
+	wasm-pack build --target web --release --out-dir $(VAULT_WASM_DIR) --features wasm-parallel,voting,frost-vault,bonsai -Z build-std=panic_abort,std --locked
+	$(MAKE) package-vault-host
+
+.PHONY: package-vault-host
+package-vault-host:
+	cp vault_host.mjs vault_storage.mjs $(VAULT_WASM_DIR)/
+	npm --prefix $(VAULT_WASM_DIR) pkg set 'files[]=vault_*.mjs'
+	node tests/check_wasm_imports.mjs $(VAULT_WASM_DIR)/zcash_wallet_wasm_bg.wasm
+	@for n in Dkg Coordinator Signer Keyset ShareBackup Canary Deposit Verification MessageSet SessionMarker EnvelopeCodec PcztTools NoiseXx Sealed RosterManifest BonsaiVault BonsaiVaultPayment BonsaiVaultProposal DeviceBackup VaultTransfer UrEncoder UrDecoder; do \
+		grep -q "class $$n" $(VAULT_WASM_DIR)/zcash_wallet_wasm.d.ts || { echo "missing vault export: $$n"; exit 1; }; \
 	done
-	@echo "vault exports present in pkg-all"
+	@echo "vault exports present in $(VAULT_WASM_DIR)"
 
 check-frost:
 	cargo check --target wasm32-unknown-unknown -Z build-std=panic_abort,std --features frost-vault
@@ -85,7 +91,7 @@ test-voting-browser:
 
 .PHONY: test-vault-browser
 test-vault-browser: build-all-wasm
-	VAULT_WASM_DIR=pkg-all npm test -- --project=desktop
+	VAULT_WASM_DIR=$(VAULT_WASM_DIR) npm test -- --project=desktop
 
 lint:
 	@cargo fmt --all --package zcash-wallet-wasm

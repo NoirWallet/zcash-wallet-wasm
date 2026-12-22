@@ -1504,6 +1504,83 @@ macro_rules! impl_web_wallet {
             }
 
             #[cfg(feature = "bonsai")]
+            pub async fn bonsai_vault_funding(&self, txid: String) -> Result<Vec<u8>, Error> {
+                use zcash_client_backend::proto::service::TxFilter;
+                use zcash_primitives::transaction::{Transaction, TxId};
+                if !matches!(self.inner.network, Network::TestNetwork) {
+                    return Err(Error::InvalidAddress);
+                }
+                let expected = TxId::from_hex(txid.trim()).map_err(|_| Error::TxIdParse)?;
+                self.inner.with_bonsai_read(async |mut client, height| {
+                    let raw = tokio_with_wasm::alias::time::timeout(
+                        self.inner.chain_data_timeout(),
+                        client.get_transaction(TxFilter { hash: expected.as_ref().to_vec(), ..Default::default() }),
+                    ).await.map_err(|_| tonic::Status::deadline_exceeded("Bonsai funding transaction request timed out"))??
+                        .into_inner();
+                    let mut bytes = raw.data.as_slice();
+                    let tx = Transaction::read_and_validate_v7(&mut bytes).map_err(|_| Error::FailedToCreateTransaction)?;
+                    if !bytes.is_empty() || tx.txid() != expected || raw.height == 0 || raw.height > u64::from(height) {
+                        return Err(Error::BonsaiQuoteChanged);
+                    }
+                    Ok(raw.data)
+                }).await
+            }
+
+            #[cfg(feature = "bonsai")]
+            pub async fn bonsai_discover_vault(
+                &self,
+                vault: &crate::bindgen::bonsai::multisig::BonsaiVault,
+                confirmed_hash: &[u8],
+                account_id: u32,
+                start: u32,
+                checkpoint_height: Option<u32>,
+                checkpoint_hash: Option<String>,
+            ) -> Result<BindingValue, Error> {
+                use crate::bindgen::bonsai::read_utxos::{Discovery, parse_receiver};
+                if !matches!(self.inner.network, Network::TestNetwork) || start >= vault.address_count() {
+                    return Err(Error::InvalidAddress);
+                }
+                let birthday = u32::from(self.inner.db.read().await.get_account_birthday(account_id.into())?);
+                let end = start.saturating_add(16).min(vault.address_count());
+                let addresses = (start..end).map(|i| vault.address(i, confirmed_hash)).collect::<Result<Vec<_>, _>>()?;
+                let page = self.inner.with_bonsai_read(async |mut client, tip| {
+                    let height = match (start, checkpoint_height, checkpoint_hash.as_deref()) {
+                        (0, None, None) => tip,
+                        (1.., Some(h), Some(_)) if h <= tip => h,
+                        _ => return Err(Error::BonsaiDiscoveryReorg),
+                    };
+                    let block_hash = self.bonsai_block_hash(&mut client, height).await?;
+                    if checkpoint_hash.as_ref().is_some_and(|hash| *hash != block_hash) || birthday > height {
+                        return Err(Error::BonsaiDiscoveryReorg);
+                    }
+                    let mut histories = Vec::new();
+                    for address in &addresses {
+                        let receiver = parse_receiver(self.inner.network, address)?;
+                        histories.push(self.bonsai_receiver_history(&mut client, &receiver, birthday, height).await?);
+                    }
+                    if self.bonsai_block_hash(&mut client, height).await? != block_hash {
+                        return Err(Error::BonsaiDiscoveryReorg);
+                    }
+                    let db = self.inner.db.read().await;
+                    if db.block_metadata(height.into())?.is_none_or(|block| hex::encode(block.block_hash().0) != block_hash) {
+                        return Err(Error::BonsaiDiscoveryReorg);
+                    }
+                    let mut receivers = Vec::new();
+                    for ((index, address), history) in (start..end).zip(&addresses).zip(histories) {
+                        let (receiver, _) = history.into_receiver(index, address.clone(), height, &db, self.inner.query_confirmations_policy(), height)?;
+                        receivers.push(receiver);
+                    }
+                    Ok(Discovery {
+                        receivers,
+                        next_receiver_index: (end < vault.address_count()).then_some(end),
+                        height,
+                        block_hash,
+                    })
+                }).await?;
+                Ok(crate::bindgen::value::to_value(&page)?)
+            }
+
+            #[cfg(feature = "bonsai")]
             async fn check_vault_snapshot(
                 &self,
                 proposal: &crate::bindgen::bonsai::multisig::payment::BonsaiVaultProposal,

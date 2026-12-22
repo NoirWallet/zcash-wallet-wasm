@@ -530,12 +530,23 @@ mod tests {
         assert!(payment.add_input(&raw, 0, 1).is_err());
         payment.add_input(&raw, 0, 0).unwrap();
         assert!(payment.add_input(&raw, 0, 0).is_err());
+        let replacement = BonsaiVault::from_batches("test", PHRASE, "d", 2, 0, &batch("d", 1), &batch("e", 1), None).unwrap();
+        assert!(payment.sweep(4_726_201, &replacement, &hash, 0).is_err());
+        let mut sweep = alice.payment(&hash).unwrap();
+        sweep.add_input(&raw, 0, 0).unwrap();
+        sweep.add_input(&raw, 1, 1).unwrap();
+        let migrated = sweep.sweep(4_726_201, &replacement, &replacement.policy_hash(), 0).unwrap();
+        assert_eq!(migrated.change(), 0);
         let proposal = build(&alice, 1_500_000);
         let request = proposal.pczt_bytes().unwrap();
         let fee = proposal.fee();
         #[cfg(all(feature = "native-sdk", not(target_arch = "wasm32")))]
         {
             let review = proposal.review(&request).unwrap();
+            let migration = migrated.review(&migrated.pczt_bytes().unwrap()).unwrap();
+            assert_eq!(migration["recipient"], replacement.address(0, &replacement.policy_hash()).unwrap());
+            assert_eq!(migration["amountZats"], "1960000");
+            assert_eq!(migration["feeZats"], "40000");
             assert_eq!(review["recipient"], recipient);
             assert_eq!(review["amountZats"], "1500000");
             assert_eq!(review["changeAddress"], alice.address(1, &hash).unwrap());

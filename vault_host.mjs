@@ -162,6 +162,75 @@ export class VaultDevice {
     return { index, address: vault.address(index, unhex(value.hash)) }
   }
 
+  async scan(wallet, vault, accountId) {
+    const name = 'policy:' + vault.usage_key()
+    const policy = await this.storage.read(name)
+    this.assertActive(vault, policy.value)
+    const receivers = []
+    let height, blockHash
+    let issued = policy.value.issued
+    let totalZats = 0n
+    let spendableZats = 0n
+    do {
+      const page = await wallet.bonsai_discover_vault(vault, unhex(policy.value.hash), accountId,
+        receivers.length, height, blockHash)
+      check(page.receivers.length && (height == null || (height === page.height && blockHash === page.blockHash)),
+        'Vault scan checkpoint changed')
+      height = page.height
+      blockHash = page.blockHash
+      for (const receiver of page.receivers) {
+        check(receiver.index === receivers.length, 'Missing vault receiver')
+        if (receiver.history.length) issued = Math.max(issued, receiver.index + 1)
+        totalZats += BigInt(receiver.balance.totalBalance)
+        spendableZats += BigInt(receiver.balance.spendableBalance)
+        receivers.push(receiver)
+      }
+      if (page.nextReceiverIndex == null) break
+      check(page.nextReceiverIndex === receivers.length, 'Invalid vault page')
+    } while (receivers.length < vault.address_count())
+    check(receivers.length === vault.address_count(), 'Incomplete vault scan')
+    if (issued > policy.value.issued) {
+      await this.storage.commit({ [name]: { revision: policy.revision, value: { ...policy.value, issued } } })
+    }
+    return {
+      height, blockHash, receivers, totalZats, spendableZats, private: false, multisig: true,
+      postQuantumAuthorization: true, recoverableZats: null,
+    }
+  }
+
+  // Each signer downloads the selected funding transactions and rebuilds the same proposal.
+  async prepare(wallet, vault, inputs, targetHeight, destination) {
+    const { value } = await this.storage.read('policy:' + vault.usage_key())
+    this.assertActive(vault, value)
+    check(await wallet.bonsai_status() === 'ready' && inputs.length > 0, 'Vault payment unavailable')
+    const payment = vault.payment(unhex(value.hash))
+    let consumed = false
+    try {
+      const funding = new Map()
+      for (const { txid, outputIndex, addressIndex } of inputs) {
+        check(/^[0-9a-f]{64}$/.test(txid) && [outputIndex, addressIndex].every(isIndex), 'Invalid vault input')
+        if (!funding.has(txid)) funding.set(txid, await wallet.bonsai_vault_funding(txid))
+        payment.add_input(funding.get(txid), outputIndex, addressIndex)
+      }
+      check(isIndex(targetHeight), 'Invalid target height')
+      if (destination.replacement) {
+        const { replacement, index } = destination
+        const record = await this.storage.read('policy:' + replacement.usage_key())
+        this.assertActive(replacement, record.value)
+        check(isIndex(index) && index < record.value.issued, 'Unconfirmed migration address')
+        consumed = true
+        return payment.sweep(targetHeight, replacement, unhex(record.value.hash), index)
+      }
+      const { recipient, amountZats, changeIndex } = destination
+      check(typeof amountZats === 'bigint' && amountZats > 0n && amountZats <= 2100000000000000n &&
+        (changeIndex == null || isIndex(changeIndex)), 'Invalid payment amount or change index')
+      consumed = true
+      return payment.prepare(targetHeight, recipient, amountZats, changeIndex)
+    } finally {
+      if (!consumed) payment.free()
+    }
+  }
+
   review(vault, policy, proposal, request) {
     this.assertActive(vault, policy)
     const review = proposal.review(request)
@@ -250,6 +319,10 @@ export class VaultDevice {
     }
     return this.pending(txId)
   }
+}
+
+function isIndex(value) {
+  return Number.isInteger(value) && value >= 0 && value <= 0xffffffff
 }
 
 async function verifyStored(wallet, receipt) {
