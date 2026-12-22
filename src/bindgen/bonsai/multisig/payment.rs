@@ -108,8 +108,12 @@ impl BonsaiVaultPayment {
     /// Transfer every selected input to a confirmed replacement policy without change.
     pub fn sweep(self, target_height: u32, replacement: &BonsaiVault, confirmed_hash: &[u8], index: u32) -> Result<BonsaiVaultProposal, Error> {
         let target = replacement.commitment(index)?;
-        if replacement.hash == self.vault.hash ||
-            self.inputs.iter().any(|(_, _, source)| self.vault.commitment(source.index()).is_ok_and(|old| old == target)) {
+        if replacement.hash == self.vault.hash
+            || self
+                .inputs
+                .iter()
+                .any(|(_, _, source)| self.vault.commitment(source.index()).is_ok_and(|old| old == target))
+        {
             return Err(invalid());
         }
         let recipient = replacement.address(index, confirmed_hash)?;

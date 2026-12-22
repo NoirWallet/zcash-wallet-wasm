@@ -26,7 +26,6 @@
 pub mod custody;
 pub mod noise;
 pub mod protocol;
-pub mod transfer;
 #[cfg(feature = "qr")]
 pub mod qr;
 pub mod roster;
@@ -34,6 +33,7 @@ pub mod seal;
 pub mod session;
 pub mod state;
 pub mod threshold;
+pub mod transfer;
 
 pub use custody::{Recovery, SessionGuard, SessionProgress, ShareBackup, ShareIdentity};
 pub use noise::{NoiseChannel, NoiseError};
