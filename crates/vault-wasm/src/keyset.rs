@@ -2,6 +2,30 @@
 
 use super::*;
 use sha2::Digest;
+use vault_keyset::VaultKeyset;
+use zcash_protocol::consensus::Network;
+
+fn network(mainnet: bool) -> Network {
+    if mainnet {
+        Network::MainNetwork
+    } else {
+        Network::TestNetwork
+    }
+}
+
+fn public_keyset(keyset: VaultKeyset) -> js_sys::Array {
+    let out = js_sys::Array::new();
+    out.push(&to_js_bytes(&keyset.fvk));
+    out.push(&JsValue::from(keyset.ufvk));
+    out.push(&JsValue::from(keyset.address));
+    out.push(&to_js_bytes(&keyset.raw_address));
+    out.push(&to_js_bytes(&keyset.fingerprint));
+    out
+}
+
+fn group_key(ak: &[u8]) -> Result<&[u8; 32], JsError> {
+    ak.try_into().map_err(|_| JsError::new("group_verifying_key must be 32 bytes"))
+}
 
 /// Keyset setup: `ak` plus the recovery key to a receiving address.
 #[wasm_bindgen]
@@ -12,26 +36,42 @@ impl Keyset {
     /// Returns `[fvk(96), ufvk, address, rawAddress(43), fingerprint(32)]`.
     #[wasm_bindgen]
     pub fn derive(group_verifying_key: &[u8], qsk: &[u8], mainnet: bool, diversifier_index: u32) -> Result<js_sys::Array, JsError> {
-        let ak: [u8; 32] = group_verifying_key
-            .try_into()
-            .map_err(|_| JsError::new("group_verifying_key must be 32 bytes"))?;
-        let qsk: [u8; 32] = qsk.try_into().map_err(|_| JsError::new("qsk must be 32 bytes"))?;
-        let network = if mainnet {
-            zcash_protocol::consensus::Network::MainNetwork
-        } else {
-            zcash_protocol::consensus::Network::TestNetwork
-        };
-        let keyset = vault_keyset::VaultKeyset::derive(&ak, &qsk, network, diversifier_index).map_err(err)?;
-        let out = js_sys::Array::new();
-        out.push(&to_js_bytes(&keyset.fvk));
-        out.push(&JsValue::from(keyset.ufvk));
-        out.push(&JsValue::from(keyset.address));
-        out.push(&to_js_bytes(&keyset.raw_address));
-        out.push(&to_js_bytes(&keyset.fingerprint));
-        Ok(out)
+        let ak = group_key(group_verifying_key)?;
+        let qsk = qsk.try_into().map_err(|_| JsError::new("qsk must be 32 bytes"))?;
+        VaultKeyset::derive(ak, qsk, network(mainnet), diversifier_index)
+            .map(public_keyset)
+            .map_err(err)
     }
 
-    /// A fresh `qsk`: the `nk`/`rivk` source, and the ZIP-2005 recovery candidate.
+    /// Generate the shared ZIP 2005 setup secret once and distribute it over authenticated sealed channels.
+    #[wasm_bindgen]
+    pub fn generate_zip2005_sk() -> js_sys::Uint8Array {
+        let mut sk = zeroize::Zeroizing::new([0; 32]);
+        rand_core::RngCore::fill_bytes(&mut rng(), sk.as_mut());
+        to_js_bytes(sk.as_ref())
+    }
+
+    /// Returns [public keyset as in derive(), secret qsk]. Keep qsk in the device's encrypted backup.
+    #[wasm_bindgen]
+    pub fn derive_zip2005(group_verifying_key: &[u8], sk: &[u8], mainnet: bool, diversifier_index: u32) -> Result<js_sys::Array, JsError> {
+        let ak = group_key(group_verifying_key)?;
+        let sk = sk.try_into().map_err(|_| JsError::new("sk must be 32 bytes"))?;
+        let (keyset, qsk) = VaultKeyset::derive_zip2005(ak, sk, network(mainnet), diversifier_index).map_err(err)?;
+        Ok(js_sys::Array::of2(&public_keyset(keyset), &to_js_bytes(qsk.as_bytes())))
+    }
+
+    /// Verify the secret against an authenticated FVK and group key before returning the public keyset.
+    #[wasm_bindgen]
+    pub fn restore_zip2005(group_verifying_key: &[u8], fvk: &[u8], qsk: &[u8], mainnet: bool, diversifier_index: u32) -> Result<js_sys::Array, JsError> {
+        let ak = group_key(group_verifying_key)?;
+        let fvk = fvk.try_into().map_err(|_| JsError::new("fvk must be 96 bytes"))?;
+        let qsk = qsk.try_into().map_err(|_| JsError::new("qsk must be 32 bytes"))?;
+        VaultKeyset::restore_zip2005(ak, fvk, qsk, network(mainnet), diversifier_index)
+            .map(public_keyset)
+            .map_err(err)
+    }
+
+    /// Generate the legacy input to derive().
     ///
     /// Generate it **once**, on one device, then deliver it to every other device over a
     /// confidential, authenticated channel — the same one the DKG round-2 packages need. Every

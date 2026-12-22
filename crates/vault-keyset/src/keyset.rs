@@ -4,19 +4,13 @@
 //! key, an address and a fingerprint, and every device must arrive at byte-identical results without
 //! any of them being able to spend on their own.
 //!
-//! The construction, in one line: `ak` from the DKG is spliced over the first 32 bytes of the
-//! standard `ak ‖ nk ‖ rivk` encoding, where `nk` and `rivk` come from an unrelated random
-//! `SpendingKey`. That key never signs — only `ak` authorizes spends — so holding it does not weaken
-//! the threshold. It is the natural candidate for the ZIP-2005 `qsk` backup discussed in the review
-//! notes, and is exported separately by [`QuantumRecoveryMaterial`].
-//!
-//! Cross-device agreement is the whole point, so the only inputs are `(ak, qsk, network,
-//! diversifier_index)` and everything else is derived. `qsk` must therefore be generated once and
-//! distributed; deriving it locally on each device would give each device a different address.
+//! Legacy vaults splice the group key into a viewing key. ZIP 2005 vaults bind the
+//! group key during derivation. The two backup formats must stay distinguishable.
 
 use sha2::{Digest, Sha256};
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
+use crate::zip2005::{self, QuantumSpendingKey};
 use orchard::keys::{FullViewingKey, Scope, SpendingKey};
 use zcash_address::unified::{Address as UnifiedAddress, Encoding, Fvk, Receiver, Revision, Ufvk, Uitem};
 use zcash_protocol::consensus::{Network, Parameters};
@@ -27,8 +21,9 @@ const FINGERPRINT_DOMAIN: &[u8] = b"noir-frost-vault/keyset-fingerprint/v1";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum KeysetError {
-    /// `qsk` is not a valid spending key (wrong length, or not a canonical scalar).
+    /// The legacy input could not be parsed as an Orchard spending key.
     InvalidRecoveryKey,
+    RecoveryMismatch,
     /// The spliced encoding did not pass `FullViewingKey::from_bytes` validation, which rejects the
     /// identity and re-derives `ivk` to reject the zero and ⊥ cases.
     InvalidFullViewingKey,
@@ -40,6 +35,7 @@ impl core::fmt::Display for KeysetError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             Self::InvalidRecoveryKey => f.write_str("qsk is not a valid spending key"),
+            Self::RecoveryMismatch => f.write_str("recovery material does not match the vault viewing key"),
             Self::InvalidFullViewingKey => f.write_str("ak ‖ nk ‖ rivk did not validate as a full viewing key"),
             Self::Encoding => f.write_str("unified encoding failed"),
         }
@@ -48,11 +44,7 @@ impl core::fmt::Display for KeysetError {
 
 impl std::error::Error for KeysetError {}
 
-/// The material a vault must be able to back up given that FROST addresses are not quantum
-/// recoverable: the `nk`/`rivk` source, together with the group key it belongs to.
-///
-/// It cannot spend. Losing it costs the ability to re-derive the viewing key and rescan history; it
-/// does not lose funds, and holding it does not let anyone produce a spend authorization signature.
+/// Legacy 64-byte backup. Its historical `qsk` field is the source of nk and rivk.
 #[derive(Clone, Zeroize, ZeroizeOnDrop)]
 pub struct QuantumRecoveryMaterial {
     pub group_verifying_key: [u8; 32],
@@ -95,9 +87,16 @@ fn hex32(b: &[u8; 32]) -> String {
     s
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeysetDerivation {
+    Legacy,
+    Zip2005,
+}
+
 /// The derived keyset. Every device must compute exactly these bytes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VaultKeyset {
+    pub derivation: KeysetDerivation,
     /// The FROST group verifying key, `ak`.
     pub group_verifying_key: [u8; 32],
     /// The Orchard-protocol full viewing key, `ak ‖ nk ‖ rivk`, 96 bytes.
@@ -115,9 +114,37 @@ pub struct VaultKeyset {
 }
 
 impl VaultKeyset {
-    /// Derive the keyset from `ak` and `qsk`. Deterministic in every input.
+    /// Preserve the original derivation for existing vaults.
     pub fn derive(group_verifying_key: &[u8; 32], qsk: &[u8; 32], network: Network, diversifier_index: u32) -> Result<Self, KeysetError> {
         let fvk = splice_fvk(group_verifying_key, qsk)?;
+        Self::from_key(KeysetDerivation::Legacy, fvk, network, diversifier_index)
+    }
+
+    /// Each participant uses the same privately agreed random sk and DKG group key.
+    /// Securely retain the returned qsk and FVK for recovery.
+    pub fn derive_zip2005(
+        group_verifying_key: &[u8; 32],
+        sk: &[u8; 32],
+        network: Network,
+        diversifier_index: u32,
+    ) -> Result<(Self, QuantumSpendingKey), KeysetError> {
+        let (fvk, qsk) = zip2005::derive(group_verifying_key, sk)?;
+        Ok((Self::from_key(KeysetDerivation::Zip2005, fvk, network, diversifier_index)?, qsk))
+    }
+
+    /// Verify a backup against the independently authenticated group key and FVK.
+    pub fn restore_zip2005(
+        group_verifying_key: &[u8; 32],
+        expected_fvk: &[u8; 96],
+        qsk: &[u8; 32],
+        network: Network,
+        diversifier_index: u32,
+    ) -> Result<Self, KeysetError> {
+        let fvk = zip2005::restore(group_verifying_key, expected_fvk, qsk)?;
+        Self::from_key(KeysetDerivation::Zip2005, fvk, network, diversifier_index)
+    }
+
+    fn from_key(derivation: KeysetDerivation, fvk: FullViewingKey, network: Network, diversifier_index: u32) -> Result<Self, KeysetError> {
         let orchard_address = fvk.address_at(diversifier_index, Scope::External);
         let raw_address = orchard_address.to_raw_address_bytes();
 
@@ -130,7 +157,8 @@ impl VaultKeyset {
         let ufvk = Ufvk::try_from_items(Revision::R0, vec![Uitem::Data(Fvk::Orchard(fvk_bytes))]).map_err(|_| KeysetError::InvalidFullViewingKey)?;
 
         Ok(Self {
-            group_verifying_key: *group_verifying_key,
+            derivation,
+            group_verifying_key: fvk_bytes[..32].try_into().expect("32-byte ak"),
             fvk: fvk_bytes,
             ufvk: ufvk.encode(&network.network_type()),
             address: ua.encode(&network.network_type()),
@@ -142,7 +170,10 @@ impl VaultKeyset {
 
     /// The address at another diversifier index. The UFVK and fingerprint do not change.
     pub fn address_at(&self, qsk: &[u8; 32], network: Network, diversifier_index: u32) -> Result<String, KeysetError> {
-        let fvk = splice_fvk(&self.group_verifying_key, qsk)?;
+        let fvk = match self.derivation {
+            KeysetDerivation::Legacy => splice_fvk(&self.group_verifying_key, qsk)?,
+            KeysetDerivation::Zip2005 => zip2005::restore(&self.group_verifying_key, &self.fvk, qsk)?,
+        };
         let raw = fvk.address_at(diversifier_index, Scope::External).to_raw_address_bytes();
         let ua = UnifiedAddress::try_from_items(Revision::R0, vec![Uitem::Data(Receiver::Orchard(raw))]).map_err(|_| KeysetError::Encoding)?;
         Ok(ua.encode(&network.network_type()))

@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 
 use frost_vault_core::threshold::{run_dkg, DkgOutput};
 use rand::rngs::OsRng;
-use vault_keyset::{KeysetError, QuantumRecoveryMaterial, VaultKeyset};
+use vault_keyset::{KeysetDerivation, KeysetError, QuantumRecoveryMaterial, VaultKeyset};
 use zcash_protocol::consensus::{Network, Parameters};
 
 fn dkg(participants: u16, threshold: u16) -> DkgOutput {
@@ -20,6 +20,53 @@ fn qsk(seed: u8) -> [u8; 32] {
     k[0] = seed;
     k[31] = 0x01; // canonical non-zero scalar encoding
     k
+}
+
+#[test]
+fn zip2005_derivation_and_legacy_address_match_independent_vectors() {
+    let mut ak = [0; 32];
+    ak[0] = 1;
+    let sk = [42; 32];
+    let net = Network::TestNetwork;
+    // Fixed outputs from the original v2 Node package.
+    let old = VaultKeyset::derive(&ak, &sk, net, 0).unwrap();
+    assert_eq!(
+        old.address,
+        "utest1arr9azxyyq472gyvnd7wg426du4arh2kv985jv5xt8gpps6r549du9a2rd9qnk8rxdz8cp5rrqgfj293lltvmlc6wsuqpstync952a4w"
+    );
+    assert_eq!(hex::encode(old.fingerprint), "a52dcd5df5c991381361d8445eac786082aca89b320bb70fd36f7734f6d32b3d");
+
+    // ZIP 2005 Orchard Key Components, computed with @noble/hashes and BigInt.
+    let (key, qsk) = VaultKeyset::derive_zip2005(&ak, &sk, net, 0).unwrap();
+    assert_eq!(key.derivation, KeysetDerivation::Zip2005);
+    assert_eq!(hex::encode(qsk.as_bytes()), "8a1ce81bc0e6f7cd3882da3b038efbf01b2395923813ea5ff67226e5563e5963");
+    assert_eq!(
+        hex::encode(key.fvk),
+        concat!(
+            "0100000000000000000000000000000000000000000000000000000000000000",
+            "18c5cd0dcf61488eec0ce2981deaa3343f36606137da78739171664d4dde5e37",
+            "8a505c9d61f242128bdf8b7444fa17403089e5f694e33692dab0661e28f84d07",
+        )
+    );
+    assert_ne!(old.address, key.address);
+    assert!(VaultKeyset::restore_zip2005(&ak, &old.fvk, qsk.as_bytes(), net, 0).is_err());
+}
+
+#[test]
+fn zip2005_recovery_binds_the_group_and_the_complete_viewing_key() {
+    let ak = dkg(2, 2).group_verifying_key().unwrap();
+    let other = dkg(2, 2).group_verifying_key().unwrap();
+    let net = Network::TestNetwork;
+    let (key, qsk) = VaultKeyset::derive_zip2005(&ak, &[7; 32], net, 0).unwrap();
+    let restored = VaultKeyset::restore_zip2005(&ak, &key.fvk, qsk.as_bytes(), net, 0).unwrap();
+    assert_eq!(restored, key);
+    let next = VaultKeyset::derive_zip2005(&ak, &[7; 32], net, 9).unwrap().0;
+    assert_eq!(restored.address_at(qsk.as_bytes(), net, 9).unwrap(), next.address);
+    assert!(VaultKeyset::restore_zip2005(&other, &key.fvk, qsk.as_bytes(), net, 0).is_err());
+    assert!(VaultKeyset::restore_zip2005(&ak, &key.fvk, &[7; 32], net, 0).is_err());
+    let mut damaged = key.fvk;
+    damaged[32] ^= 1;
+    assert!(VaultKeyset::restore_zip2005(&ak, &damaged, qsk.as_bytes(), net, 0).is_err());
 }
 
 #[test]

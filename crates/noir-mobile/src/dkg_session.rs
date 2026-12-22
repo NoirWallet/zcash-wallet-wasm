@@ -349,6 +349,18 @@ impl DkgSession {
         Ok(info)
     }
 
+    /// Derive with this ceremony's group key. Retain the secret separately from the session snapshot.
+    pub fn verify_zip2005_keyset(&self, sk: Vec<u8>, network: VaultNetwork) -> Result<crate::Zip2005KeysetInfo, NoirError> {
+        let mut sk = zeroize::Zeroizing::new(sk);
+        let mut s = self.lock()?;
+        s.require(DkgPhase::Finalized)?;
+        let info = crate::keyset_derive_zip2005(s.group_key.clone(), std::mem::take(&mut *sk), network, 0);
+        let info = s.abort_on(info)?;
+        s.fingerprint = info.keyset.fingerprint.clone();
+        s.phase = DkgPhase::KeysetVerified;
+        Ok(info)
+    }
+
     /// KeysetVerified -> Activated: the user compared fingerprints with the other devices. `confirmed_fingerprint` must
     /// equal the one derived here, otherwise an error is returned and the phase stays KeysetVerified (the user can
     /// retry or give up).

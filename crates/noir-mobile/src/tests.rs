@@ -96,76 +96,118 @@ fn dkg_keyset_and_signing_round_trip_for_every_mode() {
         assert_eq!(a.fvk.len(), 96);
         assert_eq!(&a.fvk[..32], c.ak.as_slice(), "the first 32 bytes of the FVK are ak");
 
-        let pczt = build_pczt(&a.fvk, orchard::ValuePool::Ironwood);
-        let pczt_bytes = pczt.clone().serialize().unwrap();
-
-        // Coordinator side (the extension): read the sighash and the alphas.
-        let alphas = pczt_signer_core::material::extract_alphas(&pczt).unwrap();
-        let sighash = pczt_signer_core::sighash::shielded_sighash(pczt.clone()).unwrap();
-        // The sighash the phone recomputed must match.
-        assert_eq!(pczt_sighash(pczt_bytes.clone()).unwrap(), sighash.to_vec());
-
-        // Sign with the devices this case selected; the coordinator orders them by slot internally.
-        let mut signers: Vec<u8> = chosen.to_vec();
-        signers.sort_unstable();
-        assert_eq!(signers.len(), threshold as usize);
-        let by_slot = identifiers(participants);
-        let mut coordinator = CoordinatorSession::new(
-            SessionConfig { session_id: SESSION, participants, threshold, signers: signers.clone(), identifiers: by_slot.clone() },
-            PublicKeyPackage::deserialize(&c.public_key_package).unwrap(),
-            alphas.len(),
-        )
-        .unwrap();
-
-        // Phone side: each device stores its Key Share as a record and restores it, exercising the storage path.
-        let phones: BTreeMap<u8, SignerSession> = signers
-            .iter()
-            .map(|slot| {
-                let d = &c.devices[*slot as usize];
-                let record = share_backup_encode(d.key_package.clone(), d.slot, vec![d.slot; 8], vec![9; 16], c.ak.clone()).unwrap();
-                let restored = share_backup_decode(record, c.ak.clone(), d.slot).unwrap();
-                (*slot, SignerSession::new(SESSION.to_vec(), d.slot, participants, restored.key_package).unwrap())
-            })
-            .collect();
-
-        for env in coordinator.init().unwrap() {
-            let phone = &phones[&env.recipient];
-            let reply = phone.init(env.encode()).unwrap();
-            coordinator.on_commitments(&Envelope::decode(&reply).unwrap()).unwrap();
-        }
-        coordinator.prepare_payload(sighash, alphas.clone()).unwrap();
-
-        for env in coordinator.payloads().unwrap() {
-            let phone = &phones[&env.recipient];
-            let material = phone.payload(env.encode()).unwrap();
-            assert_eq!(material.sighash, sighash.to_vec());
-
-            // The phone must verify before it approves.
-            let summary = pczt_verify_signing_request(pczt_bytes.clone(), c.ak.clone(), material.sighash.clone(), material.alphas.clone()).unwrap();
-            assert_eq!(summary.actions.len(), alphas.len());
-
-            // no share before approval
-            assert!(phone.share().is_err(), "no share before approval");
-            phone.approve().unwrap();
-            let share = phone.share().unwrap();
-            coordinator.on_share(&Envelope::decode(&share).unwrap()).unwrap();
-
-            // A nonce is destroyed once used, so a second signature is impossible.
-            assert!(phone.share().is_err(), "a nonce can only be used once");
-            assert!(phone.nonce_states().unwrap().iter().all(|s| *s >= 2));
-        }
-
-        assert_eq!(coordinator.phase(), SignPhase::SharesCollected);
-        let signatures = coordinator.aggregate().unwrap();
-
-        // The aggregate signature must be valid for rk and must go back into the PCZT.
-        for (sig, alpha) in signatures.iter().zip(alphas.iter()) {
-            threshold::verify_with_group_key_and_alpha(&c.ak.clone().try_into().unwrap(), alpha, &sighash, sig).expect("the aggregate signature must verify");
-        }
-        let pairs: Vec<(u32, [u8; 64])> = signatures.iter().enumerate().map(|(i, s)| (i as u32, *s)).collect();
-        let signed = pczt_signer_core::apply::apply_all(pczt, &pairs).expect("write back");
-        assert!(signed.ironwood().actions()[0].spend().spend_auth_sig().is_some());
+        sign_and_verify_ironwood(&c, &a.fvk, participants, threshold, chosen);
     }
+}
+
+#[test]
+fn zip2005_restored_device_signs_with_the_surviving_device() {
+    let mut c = run_ceremony(2, 2);
+    let network = VaultNetwork::Testnet;
+    let sk = keyset_generate_zip2005_sk();
+    let first = keyset_derive_zip2005(c.ak.clone(), sk.clone(), network, 0).unwrap();
+    let peer = keyset_derive_zip2005(c.ak.clone(), sk, network, 0).unwrap();
+    let target = Zip2005BackupTarget {
+        vault_id: vec![9; 16],
+        slot: 0,
+        network,
+        fingerprint: peer.keyset.fingerprint,
+    };
+    let package = std::mem::take(&mut c.devices[0].key_package);
+    let record = share_backup_encode(package, 0, vec![0; 8], target.vault_id.clone(), c.ak.clone()).unwrap();
+    let contents = Zip2005BackupContents {
+        share_record: record,
+        qsk: first.qsk,
+        fvk: first.keyset.fvk,
+        public_key_package: c.public_key_package.clone(),
+    };
+    let password = "test-only backup password";
+    let file = backup_seal_zip2005(target.clone(), contents, password.into()).unwrap();
+    assert!(backup_open(file.clone(), password.into()).is_err());
+    let recovered = backup_open_zip2005(file, password.into(), target).unwrap();
+    assert_eq!(recovered.public_key_package, c.public_key_package);
+    let key = keyset_restore_zip2005(c.ak.clone(), recovered.fvk, recovered.qsk, network, 0).unwrap();
+    assert_eq!(key.address, peer.keyset.address);
+    c.devices[0].key_package = share_backup_decode(recovered.share_record, c.ak.clone(), 0).unwrap().key_package;
+    sign_and_verify_ironwood(&c, &key.fvk, 2, 2, &[0, 1]);
+}
+
+fn sign_and_verify_ironwood(c: &Ceremony, fvk: &[u8], participants: u16, threshold: u16, chosen: &[u8]) {
+    let pczt = build_pczt(fvk, orchard::ValuePool::Ironwood);
+    let pczt_bytes = pczt.clone().serialize().unwrap();
+
+    // Coordinator side (the extension): read the sighash and the alphas.
+    let alphas = pczt_signer_core::material::extract_alphas(&pczt).unwrap();
+    let sighash = pczt_signer_core::sighash::shielded_sighash(pczt.clone()).unwrap();
+    // The sighash the phone recomputed must match.
+    assert_eq!(pczt_sighash(pczt_bytes.clone()).unwrap(), sighash.to_vec());
+
+    // Sign with the devices this case selected; the coordinator orders them by slot internally.
+    let mut signers: Vec<u8> = chosen.to_vec();
+    signers.sort_unstable();
+    assert_eq!(signers.len(), threshold as usize);
+    let by_slot = identifiers(participants);
+    let mut coordinator = CoordinatorSession::new(
+        SessionConfig {
+            session_id: SESSION,
+            participants,
+            threshold,
+            signers: signers.clone(),
+            identifiers: by_slot.clone(),
+        },
+        PublicKeyPackage::deserialize(&c.public_key_package).unwrap(),
+        alphas.len(),
+    )
+    .unwrap();
+
+    // Phone side: each device stores its Key Share as a record and restores it, exercising the storage path.
+    let phones: BTreeMap<u8, SignerSession> = signers
+        .iter()
+        .map(|slot| {
+            let d = &c.devices[*slot as usize];
+            let record = share_backup_encode(d.key_package.clone(), d.slot, vec![d.slot; 8], vec![9; 16], c.ak.clone()).unwrap();
+            let restored = share_backup_decode(record, c.ak.clone(), d.slot).unwrap();
+            (*slot, SignerSession::new(SESSION.to_vec(), d.slot, participants, restored.key_package).unwrap())
+        })
+        .collect();
+
+    for env in coordinator.init().unwrap() {
+        let phone = &phones[&env.recipient];
+        let reply = phone.init(env.encode()).unwrap();
+        coordinator.on_commitments(&Envelope::decode(&reply).unwrap()).unwrap();
+    }
+    coordinator.prepare_payload(sighash, alphas.clone()).unwrap();
+
+    for env in coordinator.payloads().unwrap() {
+        let phone = &phones[&env.recipient];
+        let material = phone.payload(env.encode()).unwrap();
+        assert_eq!(material.sighash, sighash.to_vec());
+
+        // The phone must verify before it approves.
+        let summary = pczt_verify_signing_request(pczt_bytes.clone(), c.ak.clone(), material.sighash.clone(), material.alphas.clone()).unwrap();
+        assert_eq!(summary.actions.len(), alphas.len());
+
+        // no share before approval
+        assert!(phone.share().is_err(), "no share before approval");
+        phone.approve().unwrap();
+        let share = phone.share().unwrap();
+        coordinator.on_share(&Envelope::decode(&share).unwrap()).unwrap();
+
+        // A nonce is destroyed once used, so a second signature is impossible.
+        assert!(phone.share().is_err(), "a nonce can only be used once");
+        assert!(phone.nonce_states().unwrap().iter().all(|s| *s >= 2));
+    }
+
+    assert_eq!(coordinator.phase(), SignPhase::SharesCollected);
+    let signatures = coordinator.aggregate().unwrap();
+
+    // The aggregate signature must be valid for rk and must go back into the PCZT.
+    for (sig, alpha) in signatures.iter().zip(alphas.iter()) {
+        threshold::verify_with_group_key_and_alpha(&c.ak.clone().try_into().unwrap(), alpha, &sighash, sig).expect("the aggregate signature must verify");
+    }
+    let pairs: Vec<(u32, [u8; 64])> = signatures.iter().enumerate().map(|(i, s)| (i as u32, *s)).collect();
+    let signed = pczt_signer_core::apply::apply_all(pczt, &pairs).expect("write back");
+    assert!(signed.ironwood().actions()[0].spend().spend_auth_sig().is_some());
 }
 
 #[test]
@@ -391,7 +433,7 @@ fn roster(participants: u8) -> Vec<SlotBytes> {
 }
 
 /// Drive every device through all nine phases with DkgSession; with restart set, kill the app after each step and restore from the snapshot.
-fn drive_sessions(participants: u16, threshold: u16, restart: bool) -> Vec<(Vec<u8>, VaultKeysetInfo)> {
+fn drive_sessions(participants: u16, threshold: u16, restart: bool, zip2005: bool) -> Vec<(Vec<u8>, VaultKeysetInfo)> {
     let sid = session_id_for_test();
     let mut sessions: Vec<DkgSession> = (0..participants).map(|s| DkgSession::new(sid.clone(), participants, threshold, s as u8).unwrap()).collect();
     let reboot = |sessions: &mut Vec<DkgSession>| {
@@ -431,12 +473,26 @@ fn drive_sessions(participants: u16, threshold: u16, restart: bool) -> Vec<(Vec<
         finals.push(s.finalize().unwrap());
     }
     reboot(&mut sessions);
-    let qsk = keyset_generate_qsk();
+    let secret = if zip2005 { keyset_generate_zip2005_sk() } else { keyset_generate_qsk() };
     let mut results = Vec::new();
-    for (s, fin) in sessions.iter().zip(&finals) {
+    for (s, fin) in sessions.iter_mut().zip(&finals) {
         assert_eq!(s.stage().unwrap(), DkgStage::Finalized);
-        let info = s.verify_keyset(qsk.clone(), VaultNetwork::Testnet).unwrap();
+        let info = if zip2005 {
+            let setup = s.verify_zip2005_keyset(secret.clone(), VaultNetwork::Testnet).unwrap();
+            let recovered = keyset_restore_zip2005(fin.group_verifying_key.clone(), setup.keyset.fvk.clone(), setup.qsk, VaultNetwork::Testnet, 0).unwrap();
+            assert_eq!(recovered.address, setup.keyset.address);
+            assert_eq!(recovered.fingerprint, setup.keyset.fingerprint);
+            recovered
+        } else {
+            s.verify_keyset(secret.clone(), VaultNetwork::Testnet).unwrap()
+        };
         assert_eq!(info.fingerprint.len(), 32);
+        if restart {
+            *s = DkgSession::restore(s.snapshot().unwrap()).unwrap();
+        }
+        if zip2005 {
+            assert!(s.activate(vec![0; 32]).is_err());
+        }
         s.activate(info.fingerprint.clone()).unwrap();
         assert_eq!(s.stage().unwrap(), DkgStage::Activated);
         results.push((fin.key_package.clone(), info));
@@ -448,11 +504,18 @@ fn drive_sessions(participants: u16, threshold: u16, restart: bool) -> Vec<(Vec<
 fn dkg_sessions_reach_activated_in_every_mode_even_across_restarts() {
     for (n, m) in [(2u16, 2u16), (3, 2), (3, 3)] {
         for restart in [false, true] {
-            let results = drive_sessions(n, m, restart);
+            let results = drive_sessions(n, m, restart, false);
             let first = &results[0].1;
             assert!(results.iter().all(|(_, i)| i.fingerprint == first.fingerprint && i.address == first.address), "every device's keyset must agree");
         }
     }
+}
+
+#[test]
+fn zip2005_devices_recover_the_same_vault_after_restart() {
+    let devices = drive_sessions(2, 2, true, true);
+    assert_eq!(devices[0].1.fingerprint, devices[1].1.fingerprint);
+    assert_eq!(devices[0].1.address, devices[1].1.address);
 }
 
 #[test]

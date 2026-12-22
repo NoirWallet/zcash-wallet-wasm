@@ -1,8 +1,4 @@
-//! Keyset: `ak` (the group verifying key) plus `qsk` gives the FVK, the address and the fingerprint.
-//!
-//! Every device must use the same `qsk`, or they derive different addresses. One device generates it once and
-//! distributes it through the sealed channel (`sealed_*`).
-//! Note: `qsk` only supplies nk/rivk. It cannot spend; spend authority lives only in the FROST shares.
+//! Legacy and ZIP 2005 keysets. Each device derives independently and compares fingerprints.
 
 use vault_keyset::VaultKeyset;
 use zcash_protocol::consensus::Network;
@@ -10,6 +6,7 @@ use zcash_protocol::consensus::Network;
 use crate::error::proto;
 use crate::{array32, NoirError};
 use rand_core::{OsRng, RngCore};
+use zeroize::Zeroizing;
 
 #[derive(uniffi::Enum, Clone, Copy)]
 pub enum VaultNetwork {
@@ -47,14 +44,66 @@ pub fn keyset_derive(group_verifying_key: Vec<u8>, qsk: Vec<u8>, network_kind: V
     let ak = array32(&group_verifying_key, "group_verifying_key")?;
     let qsk = array32(&qsk, "qsk")?;
     let k = VaultKeyset::derive(&ak, &qsk, consensus_network(network_kind), diversifier_index).map_err(proto)?;
-    Ok(VaultKeysetInfo {
+    Ok(public_keyset(k))
+}
+
+fn public_keyset(k: VaultKeyset) -> VaultKeysetInfo {
+    VaultKeysetInfo {
         fvk: k.fvk.to_vec(),
         ufvk: k.ufvk,
         address: k.address,
         raw_address: k.raw_address.to_vec(),
         fingerprint: k.fingerprint.to_vec(),
         diversifier_index: k.diversifier_index,
+    }
+}
+
+/// Keep qsk private when sending the public keyset to another device.
+#[derive(uniffi::Record)]
+pub struct Zip2005KeysetInfo {
+    pub keyset: VaultKeysetInfo,
+    pub qsk: Vec<u8>,
+}
+
+/// Generate once per group and distribute over the authenticated sealed channel.
+#[uniffi::export]
+pub fn keyset_generate_zip2005_sk() -> Vec<u8> {
+    let mut sk = vec![0; 32];
+    OsRng.fill_bytes(&mut sk);
+    sk
+}
+
+#[uniffi::export]
+pub fn keyset_derive_zip2005(
+    group_verifying_key: Vec<u8>,
+    sk: Vec<u8>,
+    network_kind: VaultNetwork,
+    diversifier_index: u32,
+) -> Result<Zip2005KeysetInfo, NoirError> {
+    let sk = Zeroizing::new(sk);
+    let ak = array32(&group_verifying_key, "group_verifying_key")?;
+    let sk = sk.as_slice().try_into().map_err(|_| crate::bad_input_msg("sk must be 32 bytes"))?;
+    let (k, qsk) = VaultKeyset::derive_zip2005(&ak, sk, consensus_network(network_kind), diversifier_index).map_err(proto)?;
+    Ok(Zip2005KeysetInfo {
+        keyset: public_keyset(k),
+        qsk: qsk.as_bytes().to_vec(),
     })
+}
+
+/// Check the backed-up qsk against the authenticated group key and FVK.
+#[uniffi::export]
+pub fn keyset_restore_zip2005(
+    group_verifying_key: Vec<u8>,
+    fvk: Vec<u8>,
+    qsk: Vec<u8>,
+    network_kind: VaultNetwork,
+    diversifier_index: u32,
+) -> Result<VaultKeysetInfo, NoirError> {
+    let qsk = Zeroizing::new(qsk);
+    let ak = array32(&group_verifying_key, "group_verifying_key")?;
+    let qsk = qsk.as_slice().try_into().map_err(|_| crate::bad_input_msg("qsk must be 32 bytes"))?;
+    let k = VaultKeyset::restore_zip2005(&ak, &fvk96(&fvk)?, qsk, consensus_network(network_kind), diversifier_index).map_err(proto)?;
+    Ok(public_keyset(k))
 }
 
 /// Generate a fresh `qsk`. Generate it on one device only, then distribute it sealed to the others.

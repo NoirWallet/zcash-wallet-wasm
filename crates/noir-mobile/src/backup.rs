@@ -14,8 +14,10 @@
 //! memory until it is collected.
 //!
 //! File format (little-endian):
-//! `"NOIRBAK1"(8) || version(1)=1 || kdf(1)=1 (Argon2id) || m_kib(4) || t(4) || lanes(1) || salt(16) ||
+//! `"NOIRBAK1"(8) || version(1) || kdf(1)=1 (Argon2id) || m_kib(4) || t(4) || lanes(1) || salt(16) ||
 //! nonce(24) || vault_id_len(1) || vault_id || slot(1) || ciphertext (with a 16-byte authentication tag)`
+//! Version 1 carries the legacy share, optional secret and host metadata. Version 2 binds a ZIP 2005
+//! share, mandatory qsk, FVK, public key package and network-specific fingerprint.
 
 use argon2::{Algorithm, Argon2, Params, Version};
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
@@ -23,10 +25,11 @@ use chacha20poly1305::{XChaCha20Poly1305, XNonce};
 use rand_core::{OsRng, RngCore};
 use zeroize::{Zeroize, Zeroizing};
 
-use crate::NoirError;
+use crate::{NoirError, VaultNetwork};
 
 const MAGIC: &[u8; 8] = b"NOIRBAK1";
-const VERSION: u8 = 1;
+const LEGACY: u8 = 1;
+const ZIP2005: u8 = 2;
 const KDF_ARGON2ID: u8 = 1;
 
 /// Production parameters: 64 MiB, 3 passes, single-threaded. Roughly a fraction of a second on a phone.
@@ -66,6 +69,7 @@ pub struct BackupContents {
 }
 
 struct Parsed {
+    version: u8,
     m_kib: u32,
     t: u32,
     lanes: u8,
@@ -116,7 +120,7 @@ fn parse_header(bytes: &[u8]) -> Result<Parsed, NoirError> {
         return Err(invalid("not a backup file"));
     }
     let version = take(1)?[0];
-    if version != VERSION {
+    if !matches!(version, LEGACY | ZIP2005) {
         return Err(invalid("unsupported backup version"));
     }
     if take(1)?[0] != KDF_ARGON2ID {
@@ -136,7 +140,16 @@ fn parse_header(bytes: &[u8]) -> Result<Parsed, NoirError> {
     }
     let vault_id = take(id_len)?.to_vec();
     let slot = take(1)?[0];
-    Ok(Parsed { m_kib, t, lanes, salt, nonce, header: BackupHeader { vault_id, slot }, header_len: pos })
+    Ok(Parsed {
+        version,
+        m_kib,
+        t,
+        lanes,
+        salt,
+        nonce,
+        header: BackupHeader { vault_id, slot },
+        header_len: pos,
+    })
 }
 
 fn seal_with(
@@ -146,14 +159,8 @@ fn seal_with(
     qsk: &[u8],
     public_info: &[u8],
     password: &str,
-    (m_kib, t, lanes): (u32, u32, u8),
+    params: (u32, u32, u8),
 ) -> Result<Vec<u8>, NoirError> {
-    if password.chars().count() < MIN_PASSWORD_CHARS {
-        return Err(invalid("password is too short"));
-    }
-    if vault_id.is_empty() || vault_id.len() > MAX_VAULT_ID {
-        return Err(invalid("bad vault id length"));
-    }
     // Empty means this device kept no qsk (it was restored from a mnemonic); otherwise exactly 32 bytes.
     if !qsk.is_empty() && qsk.len() != 32 {
         return Err(invalid("qsk must be empty or 32 bytes"));
@@ -161,6 +168,21 @@ fn seal_with(
     if share_record.is_empty() || public_info.is_empty() {
         return Err(invalid("share record and public info are required"));
     }
+    seal_blocks(LEGACY, vault_id, slot, &[share_record, qsk, public_info], password, params)
+}
+
+fn seal_blocks(version: u8, vault_id: &[u8], slot: u8, blocks: &[&[u8]], password: &str, (m_kib, t, lanes): (u32, u32, u8)) -> Result<Vec<u8>, NoirError> {
+    if password.chars().count() < MIN_PASSWORD_CHARS {
+        return Err(invalid("password is too short"));
+    }
+    if vault_id.is_empty() || vault_id.len() > MAX_VAULT_ID {
+        return Err(invalid("bad vault id length"));
+    }
+    let size = blocks
+        .iter()
+        .try_fold(0usize, |n, b| n.checked_add(4)?.checked_add(b.len()))
+        .filter(|n| *n <= MAX_PAYLOAD)
+        .ok_or_else(|| invalid("backup payload too large"))?;
 
     let mut salt = [0u8; 16];
     let mut nonce = [0u8; 24];
@@ -169,7 +191,7 @@ fn seal_with(
 
     let mut header = Vec::new();
     header.extend_from_slice(MAGIC);
-    header.push(VERSION);
+    header.push(version);
     header.push(KDF_ARGON2ID);
     header.extend_from_slice(&m_kib.to_le_bytes());
     header.extend_from_slice(&t.to_le_bytes());
@@ -180,12 +202,9 @@ fn seal_with(
     header.extend_from_slice(vault_id);
     header.push(slot);
 
-    let mut plaintext = Zeroizing::new(Vec::new());
-    put_block(&mut plaintext, share_record);
-    put_block(&mut plaintext, qsk);
-    put_block(&mut plaintext, public_info);
-    if plaintext.len() > MAX_PAYLOAD {
-        return Err(invalid("backup payload too large"));
+    let mut plaintext = Zeroizing::new(Vec::with_capacity(size));
+    for block in blocks {
+        put_block(&mut plaintext, block);
     }
 
     let key = derive_key(password, &salt, m_kib, t, lanes)?;
@@ -229,14 +248,27 @@ pub fn backup_open(bytes: Vec<u8>, password: String) -> Result<BackupContents, N
     result
 }
 
-fn open_inner(bytes: &[u8], password: &str) -> Result<BackupContents, NoirError> {
+fn open_blocks(bytes: &[u8], password: &str, version: u8) -> Result<(BackupHeader, Zeroizing<Vec<u8>>), NoirError> {
     let p = parse_header(bytes)?;
+    if p.version != version {
+        return Err(invalid("unexpected backup version"));
+    }
     let (aad, ciphertext) = bytes.split_at(p.header_len);
+    if ciphertext.len() > MAX_PAYLOAD + 16 {
+        return Err(invalid("backup payload too large"));
+    }
     let key = derive_key(password, &p.salt, p.m_kib, p.t, p.lanes)?;
     let cipher = XChaCha20Poly1305::new(key.as_ref().into());
     let plaintext = Zeroizing::new(
-        cipher.decrypt(XNonce::from_slice(&p.nonce), Payload { msg: ciphertext, aad }).map_err(|_| NoirError::AuthenticationFailed)?,
+        cipher
+            .decrypt(XNonce::from_slice(&p.nonce), Payload { msg: ciphertext, aad })
+            .map_err(|_| NoirError::AuthenticationFailed)?,
     );
+    Ok((p.header, plaintext))
+}
+
+fn open_inner(bytes: &[u8], password: &str) -> Result<BackupContents, NoirError> {
+    let (header, plaintext) = open_blocks(bytes, password, LEGACY)?;
     let mut pos = 0usize;
     let share_record = take_block(&plaintext, &mut pos)?.to_vec();
     let qsk = take_block(&plaintext, &mut pos)?.to_vec();
@@ -244,7 +276,109 @@ fn open_inner(bytes: &[u8], password: &str) -> Result<BackupContents, NoirError>
     if pos != plaintext.len() || (!qsk.is_empty() && qsk.len() != 32) {
         return Err(invalid("malformed backup payload"));
     }
-    Ok(BackupContents { vault_id: p.header.vault_id, slot: p.header.slot, share_record, qsk, public_info })
+    Ok(BackupContents {
+        vault_id: header.vault_id,
+        slot: header.slot,
+        share_record,
+        qsk,
+        public_info,
+    })
+}
+
+/// Obtain these values from the confirmed vault or another device, never from the file being opened.
+#[derive(uniffi::Record, Clone)]
+pub struct Zip2005BackupTarget {
+    pub vault_id: Vec<u8>,
+    pub slot: u8,
+    pub network: VaultNetwork,
+    pub fingerprint: Vec<u8>,
+}
+
+/// One device's secrets and the public package needed to verify the share.
+#[derive(uniffi::Record, Zeroize)]
+pub struct Zip2005BackupContents {
+    pub share_record: Vec<u8>,
+    pub qsk: Vec<u8>,
+    pub fvk: Vec<u8>,
+    pub public_key_package: Vec<u8>,
+}
+
+impl Zip2005BackupContents {
+    fn validate(&self, target: &Zip2005BackupTarget) -> Result<(), NoirError> {
+        use crate::error::proto;
+        use frost_vault_core::{custody::ShareBackup, threshold};
+        use reddsa::frost::redpallas::frost::keys::VerifyingShare;
+
+        let fvk: &[u8; 96] = self.fvk.as_slice().try_into().map_err(|_| invalid("fvk must be 96 bytes"))?;
+        let qsk = self.qsk.as_slice().try_into().map_err(|_| invalid("qsk must be 32 bytes"))?;
+        let network = crate::keyset::consensus_network(target.network);
+        if vault_keyset::fingerprint_from_fvk(fvk, network) != target.fingerprint.as_slice() {
+            return Err(invalid("vault fingerprint mismatch"));
+        }
+        let group = fvk[..32].try_into().expect("32-byte ak");
+        vault_keyset::VaultKeyset::restore_zip2005(group, fvk, qsk, network, 0).map_err(proto)?;
+        let share = ShareBackup::from_bytes(&self.share_record, group, target.slot).map_err(proto)?;
+        let kp = share.key_package().map_err(proto)?;
+        let public = threshold::PublicKeyPackage::deserialize(&self.public_key_package).map_err(proto)?;
+        let id = threshold::slot_identifier(target.slot).map_err(proto)?;
+        if share.identity().vault_id != target.vault_id
+            || *kp.identifier() != id
+            || !share.matches_group(&public)
+            || !threshold::SUPPORTED_MODES.contains(&(public.max_signers(), *kp.min_signers()))
+            || public.min_signers() != Some(*kp.min_signers())
+            || public.verifying_shares().get(&id) != Some(kp.verifying_share())
+            || VerifyingShare::from(kp.signing_share().clone()) != *kp.verifying_share()
+        {
+            return Err(invalid("share does not match the vault and slot"));
+        }
+        Ok(())
+    }
+}
+
+fn seal_zip2005(target: &Zip2005BackupTarget, contents: &Zip2005BackupContents, password: &str, params: (u32, u32, u8)) -> Result<Vec<u8>, NoirError> {
+    contents.validate(target)?;
+    let blocks: &[&[u8]] = &[
+        &contents.share_record,
+        &contents.qsk,
+        &contents.fvk,
+        &contents.public_key_package,
+        &target.fingerprint,
+    ];
+    seal_blocks(ZIP2005, &target.vault_id, target.slot, blocks, password, params)
+}
+
+#[uniffi::export]
+pub fn backup_seal_zip2005(target: Zip2005BackupTarget, contents: Zip2005BackupContents, password: String) -> Result<Vec<u8>, NoirError> {
+    let contents = Zeroizing::new(contents);
+    let password = Zeroizing::new(password);
+    seal_zip2005(&target, &contents, &password, (PROD_M_KIB, PROD_T, PROD_LANES))
+}
+
+#[uniffi::export]
+pub fn backup_open_zip2005(bytes: Vec<u8>, password: String, target: Zip2005BackupTarget) -> Result<Zip2005BackupContents, NoirError> {
+    let (header, plaintext) = open_blocks(&bytes, &Zeroizing::new(password), ZIP2005)?;
+    if header.vault_id != target.vault_id || header.slot != target.slot {
+        return Err(invalid("backup belongs to a different vault or slot"));
+    }
+    let mut pos = 0;
+    let share_record = take_block(&plaintext, &mut pos)?;
+    let qsk = take_block(&plaintext, &mut pos)?;
+    let fvk = take_block(&plaintext, &mut pos)?;
+    let public_key_package = take_block(&plaintext, &mut pos)?;
+    if take_block(&plaintext, &mut pos)? != target.fingerprint || pos != plaintext.len() {
+        return Err(invalid("invalid ZIP 2005 backup or vault fingerprint"));
+    }
+    let mut contents = Zip2005BackupContents {
+        share_record: share_record.to_vec(),
+        qsk: qsk.to_vec(),
+        fvk: fvk.to_vec(),
+        public_key_package: public_key_package.to_vec(),
+    };
+    if let Err(error) = contents.validate(&target) {
+        contents.zeroize();
+        return Err(error);
+    }
+    Ok(contents)
 }
 
 #[cfg(test)]
@@ -257,6 +391,48 @@ mod tests {
 
     fn sample() -> Vec<u8> {
         seal_with(b"vault-0001", 2, &[7u8; 300], &[9u8; 32], b"{\"public\":true}", PASSWORD, FAST).unwrap()
+    }
+
+    #[test]
+    fn zip2005_backup_rejects_downgrade_and_mismatched_material() {
+        let dkg = frost_vault_core::threshold::run_dkg(2, 2, &mut OsRng).unwrap();
+        let group = dkg.group_verifying_key().unwrap().to_vec();
+        let network = VaultNetwork::Testnet;
+        let setup = crate::keyset_derive_zip2005(group.clone(), vec![42; 32], network, 0).unwrap();
+        let target = Zip2005BackupTarget {
+            vault_id: vec![1; 16],
+            slot: 0,
+            network,
+            fingerprint: setup.keyset.fingerprint,
+        };
+        let record = |i: usize| {
+            let kp = dkg.key_packages[&dkg.identifiers[i]].serialize().unwrap();
+            crate::share_backup_encode(kp, 0, vec![2; 8], target.vault_id.clone(), group.clone()).unwrap()
+        };
+        let mut contents = Zip2005BackupContents {
+            share_record: record(0),
+            qsk: setup.qsk,
+            fvk: setup.keyset.fvk,
+            public_key_package: dkg.pubkeys.serialize().unwrap(),
+        };
+        let file = seal_zip2005(&target, &contents, PASSWORD, FAST).unwrap();
+        assert!(backup_open_zip2005(sample(), PASSWORD.into(), target.clone()).is_err());
+        assert!(backup_open_zip2005(file.clone(), "incorrect password".into(), target.clone()).is_err());
+        let mut other = target.clone();
+        other.fingerprint[0] ^= 1;
+        assert!(backup_open_zip2005(file.clone(), PASSWORD.into(), other).is_err());
+        let mut wrong_network = target.clone();
+        wrong_network.network = VaultNetwork::Mainnet;
+        assert!(backup_open_zip2005(file.clone(), PASSWORD.into(), wrong_network).is_err());
+        let mut downgraded = file;
+        downgraded[8] = LEGACY;
+        assert!(matches!(backup_open(downgraded, PASSWORD.into()), Err(NoirError::AuthenticationFailed)));
+
+        contents.share_record = record(1);
+        assert!(seal_zip2005(&target, &contents, PASSWORD, FAST).is_err());
+        contents.share_record = record(0);
+        contents.qsk.clear();
+        assert!(seal_zip2005(&target, &contents, PASSWORD, FAST).is_err());
     }
 
     #[test]
@@ -313,9 +489,9 @@ mod tests {
         assert!(backup_peek(b"NOTABACKUPFILE".to_vec()).is_err());
         assert!(backup_open(file[..20].to_vec(), PASSWORD.into()).is_err());
         assert!(backup_open(file[..file.len() - 1].to_vec(), PASSWORD.into()).is_err());
-        let mut v2 = file.clone();
-        v2[8] = 2;
-        assert!(backup_open(v2, PASSWORD.into()).is_err(), "an unknown version is refused");
+        let mut unknown = file.clone();
+        unknown[8] = 0xff;
+        assert!(backup_open(unknown, PASSWORD.into()).is_err(), "an unknown version is refused");
         // A hostile file with huge KDF parameters must be refused before deriving anything.
         let mut huge = file.clone();
         huge[10..14].copy_from_slice(&u32::MAX.to_le_bytes());
