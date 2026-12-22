@@ -224,6 +224,7 @@ impl BonsaiVaultProposal {
 }
 
 mod review;
+mod store;
 mod usage;
 
 struct EncodedProposal {

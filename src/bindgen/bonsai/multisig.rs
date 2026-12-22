@@ -597,6 +597,33 @@ mod tests {
         assert_eq!(u64::from(outputs[0].value()), 1_500_000);
         assert_eq!(outputs[1].commitment(), coins[1].commitment());
         assert_eq!(u64::from(outputs[1].value()), 500_000 - fee);
+
+        use zcash_client_backend::data_api::{Account, AccountBirthday, AccountPurpose, WalletRead, WalletWrite, chain::ChainState};
+        use zcash_client_memory::MemoryWalletDb;
+        use zcash_keys::keys::UnifiedSpendingKey;
+        use zcash_primitives::block::BlockHash;
+        let network = Network::TestNetwork;
+        let mut db = MemoryWalletDb::new(network, crate::PRUNING_DEPTH);
+        let birthday = AccountBirthday::from_parts(ChainState::empty(4_726_000.into(), BlockHash([0; 32])), None);
+        let viewing = UnifiedSpendingKey::from_seed(&network, &[23; 32], zip32::AccountId::ZERO)
+            .unwrap()
+            .to_unified_full_viewing_key();
+        let account = db
+            .import_account_ufvk("vault", &viewing, &birthday, AccountPurpose::Spending { derivation: None }, None)
+            .unwrap()
+            .id();
+        let extract = || build(&alice, 1_500_000).extract_spend(&alice_copy, &carol_copy, None).unwrap();
+        let receipt = extract().store(&mut db, account, 4_726_200).unwrap();
+        assert_eq!(receipt["rawTxSha256"], hex::encode(Sha256::digest(&signed)));
+        let mut encoded = Vec::new();
+        db.encode(&mut encoded).unwrap();
+        let mut db = MemoryWalletDb::decode_new(&encoded[..], network, crate::PRUNING_DEPTH).unwrap();
+        let id = zcash_primitives::transaction::TxId::from_bytes(*tx.txid().as_ref());
+        assert_eq!(receipt["txId"], id.to_string());
+        let mut stored = Vec::new();
+        db.get_transaction(id).unwrap().unwrap().write(&mut stored).unwrap();
+        assert_eq!(stored, signed);
+        assert!(matches!(extract().store(&mut db, account, 4_726_200), Err(Error::BonsaiQuoteChanged)));
     }
 
     fn check_vault_inputs(proposal: &payment::BonsaiVaultProposal, request: &[u8], txid: &[u8; 32]) {

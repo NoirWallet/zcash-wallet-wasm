@@ -53,12 +53,6 @@ impl BonsaiVaultProposal {
                 value_zats: u64::from(input.coin().value()).to_string(),
             })
             .collect();
-        let address = |output: &zakura_bonsai_primitives::transaction::pq::pczt::Output| {
-            let receiver = PqP2shReceiver::from_parts(PqScheme::BONSAI, *output.txout().commitment());
-            UnifiedAddress::from_pq_p2sh_receiver(None, receiver, None, None)
-                .encode_revision(&Network::TestNetwork, Revision::R2)
-                .map_err(super::failed)
-        };
         let payment = bundle.outputs().first().ok_or_else(invalid)?;
         Ok(to_value(&Review {
             network: "test",
@@ -75,6 +69,13 @@ impl BonsaiVaultProposal {
             expiry_height: self.pczt.global().expiry_height(),
         })?)
     }
+}
+
+pub(super) fn address(output: &zakura_bonsai_primitives::transaction::pq::pczt::Output) -> Result<String, Error> {
+    let receiver = PqP2shReceiver::from_parts(PqScheme::BONSAI, *output.txout().commitment());
+    UnifiedAddress::from_pq_p2sh_receiver(None, receiver, None, None)
+        .encode_revision(&Network::TestNetwork, Revision::R2)
+        .map_err(super::failed)
 }
 
 impl BonsaiVaultProposal {

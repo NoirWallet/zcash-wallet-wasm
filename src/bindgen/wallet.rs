@@ -101,7 +101,7 @@ pub(crate) fn native_pq_payment(db: &MemoryWalletDb<Network>, account: AccountId
 }
 
 #[cfg(feature = "bonsai")]
-fn bonsai_input_error(error: zcash_client_memory::Error) -> Error {
+pub(crate) fn bonsai_input_error(error: zcash_client_memory::Error) -> Error {
     match error {
         // The availability check uses this variant when a locally stored transaction spent an input.
         zcash_client_memory::Error::Other(_) => Error::BonsaiQuoteChanged,
@@ -1465,6 +1465,36 @@ macro_rules! impl_web_wallet {
                 proposal: &crate::bindgen::bonsai::multisig::payment::BonsaiVaultProposal,
                 request: &[u8],
             ) -> Result<u32, Error> {
+                self.check_vault_snapshot(proposal, request).await.map(|(height, _)| height)
+            }
+
+            /// Store a signed vault transaction without broadcasting. Persist the wallet
+            /// and the returned receipt before submitting by transaction ID.
+            #[cfg(feature = "bonsai")]
+            pub async fn store_bonsai_vault_payment(
+                &self,
+                account_id: u32,
+                proposal: crate::bindgen::bonsai::multisig::payment::BonsaiVaultProposal,
+                request: &[u8],
+                first: &[u8],
+                second: &[u8],
+                third: Option<Vec<u8>>,
+            ) -> Result<BindingValue, Error> {
+                let (height, hash) = self.check_vault_snapshot(&proposal, request).await?;
+                let spend = proposal.extract_spend(first, second, third)?;
+                let mut db = self.inner.db.write().await;
+                if db.block_metadata(height.into())?.is_none_or(|block| hex::encode(block.block_hash().0) != hash) {
+                    return Err(Error::BonsaiQuoteChanged);
+                }
+                Ok(crate::bindgen::value::to_value(&spend.store(&mut db, account_id.into(), height)?)?)
+            }
+
+            #[cfg(feature = "bonsai")]
+            async fn check_vault_snapshot(
+                &self,
+                proposal: &crate::bindgen::bonsai::multisig::payment::BonsaiVaultProposal,
+                request: &[u8],
+            ) -> Result<(u32, String), Error> {
                 use crate::bindgen::bonsai::read_utxos::{parse_receiver, receiver_funds};
                 if !matches!(self.inner.network, crate::Network::TestNetwork) {
                     return Err(Error::InvalidAddress);
@@ -1488,7 +1518,7 @@ macro_rules! impl_web_wallet {
                         *coins = receiver_funds(&db, self.inner.query_confirmations_policy(), height, coins)?.spendable;
                     }
                     proposal.check_spendable(height, &available)?;
-                    Ok(height)
+                    Ok((height, before))
                 }).await
             }
 
