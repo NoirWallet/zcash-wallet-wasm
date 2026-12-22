@@ -242,6 +242,18 @@ pub fn mnemonic_to_addresses(network: &str, phrase: &str, passphrase: &str, acco
     Ok(crate::bindgen::value::to_value(&result)?)
 }
 
+#[cfg(feature = "bonsai")]
+#[cfg_attr(not(all(feature = "native-sdk", not(target_arch = "wasm32"))), wasm_bindgen)]
+pub fn mnemonic_to_bonsai_address(network: &str, phrase: &str, passphrase: &str, account_index: u32) -> Result<String, Error> {
+    use super::bonsai;
+
+    let network = network.parse::<crate::Network>()?;
+    let account = zip32::AccountId::try_from(account_index)?;
+    let height = crate::wallet::nu8_activation_height(network).ok_or(Error::BonsaiActivationUnknown)?;
+    let seed = bonsai::mnemonic_seed(phrase, passphrase)?;
+    bonsai::receive_address(network, &seed, account, 0, height.into())
+}
+
 /// Parse a unified address string and extract individual receiver addresses.
 ///
 /// # Arguments

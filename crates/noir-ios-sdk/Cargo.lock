@@ -5084,6 +5084,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "zcash-verify"
+version = "0.1.0"
+dependencies = [
+ "bitcoin_hashes 0.13.0",
+]
+
+[[package]]
 name = "zcash-wallet-wasm"
 version = "0.1.0"
 dependencies = [
@@ -5091,7 +5098,6 @@ dependencies = [
  "async-trait",
  "base64 0.22.1",
  "bip0039",
- "bitcoin_hashes 0.13.0",
  "bs58",
  "console_error_panic_hook",
  "ff 0.14.0",
@@ -5135,6 +5141,7 @@ dependencies = [
  "wasm-bindgen-futures",
  "web-sys",
  "web-time",
+ "zcash-verify",
  "zcash_address",
  "zcash_client_backend",
  "zcash_client_memory",

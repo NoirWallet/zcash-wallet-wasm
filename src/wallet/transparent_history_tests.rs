@@ -191,6 +191,7 @@ fn fixture() -> (Wallet<MemoryWalletDb<Network>, HistoryRpc>, Transaction, servi
         transparent_history_lock: Default::default(),
         zero_indexer_clients: vec![],
         zero_indexer_send_timeout: super::DEFAULT_ZERO_INDEXER_SEND_TIMEOUT,
+        broadcast_policy: Default::default(),
         network,
         confirmations_policy: zcash_client_backend::data_api::wallet::ConfirmationsPolicy::default(),
         compact_block_cdn: None,
@@ -404,6 +405,67 @@ async fn lightwalletd_failover_retries_a_sync_on_the_matching_network() {
 }
 
 #[tokio::test]
+async fn account_import_restarts_the_birthday_lookup_after_tree_state_failure() {
+    let network = Network::MainNetwork;
+    let main = HistoryRpc::default();
+    let backup = HistoryRpc::default();
+    let mut wallet = Wallet::new(MemoryWalletDb::new(network, 100), main.clone(), network).unwrap();
+    wallet.set_lightwalletd_options(vec![backup.clone()], Duration::from_secs(1), Duration::from_secs(1), vec![]);
+    let ufvk = UnifiedSpendingKey::from_seed(&network, &[42; 32], zip32::AccountId::ZERO)
+        .unwrap()
+        .to_unified_full_viewing_key();
+    main.reply(
+        "/GetLatestBlock",
+        vec![service::BlockId {
+            height: (BIRTHDAY + 101).into(),
+            ..Default::default()
+        }],
+    );
+    main.fail::<service::TreeState>("/GetTreeState", tonic::Status::unavailable("offline"));
+    backup.reply(
+        "/GetLightdInfo",
+        vec![service::LightdInfo {
+            chain_name: "main".into(),
+            ..Default::default()
+        }],
+    );
+    backup.reply(
+        "/GetLatestBlock",
+        vec![service::BlockId {
+            height: (BIRTHDAY + 100).into(),
+            ..Default::default()
+        }],
+    );
+    backup.reply("/GetTreeState", vec![empty_range_anchor(BIRTHDAY - 1, 1)]);
+    let account = wallet.import_account_ufvk("import", &ufvk, None, AccountPurpose::ViewOnly, None).await.unwrap();
+    assert_eq!(wallet.db.read().await.get_account_birthday(account).unwrap(), BIRTHDAY);
+}
+
+#[tokio::test]
+async fn standard_fee_uses_a_supported_endpoint_before_the_local_rule() {
+    let main = HistoryRpc::default();
+    let backup = HistoryRpc::default();
+    let mut wallet = Wallet::new(MemoryWalletDb::new(Network::MainNetwork, 100), main.clone(), Network::MainNetwork).unwrap();
+    wallet.set_lightwalletd_options(vec![backup.clone()], Duration::from_secs(1), Duration::from_secs(1), vec![]);
+    main.fail::<service::StandardFee>("/GetStandardFee", tonic::Status::unimplemented("old lightwalletd"));
+    backup.reply(
+        "/GetLightdInfo",
+        vec![service::LightdInfo {
+            chain_name: "main".into(),
+            ..Default::default()
+        }],
+    );
+    backup.reply(
+        "/GetStandardFee",
+        vec![service::StandardFee {
+            fee_zat: 2_500,
+            estimator_version: 0,
+        }],
+    );
+    assert_eq!(wallet.resolve_transfer_fee(None).await.unwrap(), Some(2_500));
+}
+
+#[tokio::test]
 async fn lightwalletd_broadcast_stays_uncertain_after_a_fallback_rejection() {
     let (mut wallet, _, raw) = fixture();
     let main = HistoryRpc::default();
@@ -431,10 +493,99 @@ async fn lightwalletd_broadcast_stays_uncertain_after_a_fallback_rejection() {
         super::DEFAULT_BLOCK_STREAM_IDLE_TIMEOUT,
         vec![],
     );
-    let status = wallet.submit_to_lightwalletd(raw, false).await.unwrap_err();
+    let status = wallet.submit_to_lightwalletd(raw, false, None, None).await.unwrap_err();
     assert_eq!(status.code(), tonic::Code::DeadlineExceeded);
     assert!(main.0.lock().unwrap().is_empty());
     assert!(backup.0.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn lightwalletd_broadcast_starts_preferred_and_distinct_providers_before_filling_spare_slots() {
+    let (mut wallet, transaction, raw) = fixture();
+    let primary = HistoryRpc::default();
+    let preferred = HistoryRpc::default();
+    let other = HistoryRpc::default();
+    for endpoint in [&preferred, &other] {
+        endpoint.reply(
+            "/GetLightdInfo",
+            vec![service::LightdInfo {
+                chain_name: "main".into(),
+                ..Default::default()
+            }],
+        );
+    }
+    let primary_reply = primary.pending_reply::<service::SendResponse>("/SendTransaction");
+    let preferred_reply = preferred.pending_reply::<service::SendResponse>("/SendTransaction");
+    let other_reply = other.pending_reply::<service::SendResponse>("/SendTransaction");
+    let groups = super::group_lightwalletd_endpoints(&[
+        "https://a.first.invalid".into(),
+        "https://b.first.invalid".into(),
+        "https://c.first.invalid".into(),
+        "https://second.invalid".into(),
+    ]);
+    wallet.client = super::CompactTxStreamerClient::new(primary.clone());
+    wallet.set_lightwalletd_options(
+        vec![HistoryRpc::default(), preferred.clone(), other.clone()],
+        Duration::from_secs(10),
+        super::DEFAULT_BLOCK_STREAM_IDLE_TIMEOUT,
+        groups,
+    );
+    let fallback = wallet.lightwalletd_fallback.as_ref().unwrap();
+    fallback.preferred.store(2, std::sync::atomic::Ordering::Relaxed);
+    wallet.set_zero_indexer_options(vec![HistoryRpc::default()], Duration::from_secs(1));
+    let policy = super::BroadcastPolicy {
+        max_endpoints: 3.try_into().unwrap(),
+    };
+    let transaction = super::TransactionToSubmit {
+        txid: transaction.txid(),
+        raw,
+        requires_zero_indexer: false,
+        has_pq_inputs: false,
+    };
+    let mut send = Box::pin(wallet.submit_raw_transaction(transaction, None, Some(policy)));
+    assert!(poll!(send.as_mut()).is_pending());
+    for endpoint in [&primary, &preferred, &other] {
+        assert!(endpoint.0.lock().unwrap().is_empty());
+    }
+    other_reply.send(Ok(service::SendResponse::default())).await.unwrap();
+    drop(other_reply);
+    assert_eq!(send.now_or_never().unwrap().unwrap().error_code, 0);
+    assert!(primary_reply.is_closed() && preferred_reply.is_closed());
+}
+
+#[tokio::test]
+async fn single_endpoint_broadcast_exhausts_one_pool_before_fallback_and_keeps_uncertainty() {
+    let (mut wallet, transaction, raw) = fixture();
+    let zero = HistoryRpc::default();
+    let pending = zero.pending_reply::<service::SendResponse>("/SendTransaction");
+    let primary = HistoryRpc::default();
+    primary.reply(
+        "/SendTransaction",
+        vec![service::SendResponse {
+            error_code: -26,
+            error_message: "rejected".into(),
+        }],
+    );
+    wallet.client = super::CompactTxStreamerClient::new(primary.clone());
+    wallet.set_lightwalletd_options(vec![HistoryRpc::default()], Duration::from_secs(1), Duration::from_secs(1), vec![]);
+    wallet.set_zero_indexer_options(vec![zero, HistoryRpc::default()], Duration::from_secs(10));
+    *wallet.broadcast_policy.lock().unwrap() = Some(super::BroadcastPolicy {
+        max_endpoints: 1.try_into().unwrap(),
+    });
+    let transaction = super::TransactionToSubmit {
+        txid: transaction.txid(),
+        raw,
+        requires_zero_indexer: true,
+        has_pq_inputs: false,
+    };
+    let mut send = Box::pin(wallet.submit_loaded_transfer_transactions(nonempty::NonEmpty::new(transaction), None));
+    assert!(poll!(send.as_mut()).is_pending());
+    assert_eq!(primary.0.lock().unwrap().len(), 1);
+    *wallet.broadcast_policy.lock().unwrap() = None;
+    pending.send(Err(tonic::Status::unavailable("no acknowledgement"))).await.unwrap();
+    drop(pending);
+    assert_eq!(send.await.transactions[0].status, super::TransferSubmissionStatus::Unknown);
+    assert!(primary.0.lock().unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -1440,6 +1591,20 @@ async fn check_cdn_history_and_rpc_tail(version: u8) {
     let base_url = format!("https://history.fixture.invalid/compact-blocks/v{version}");
     wallet.compact_block_cdn = Some(CompactBlockCdnConfig::new(base_url.clone(), None, None, None).unwrap());
 
+    // Even if every chunk exceeds the target, consume one whole chunk at a time.
+    let mut source = super::HistoricalSource::load(Network::MainNetwork, wallet.compact_block_cdn.clone().unwrap()).await.unwrap();
+    let limit = Some(1);
+    let (_, blocks, _) = source.download(BIRTHDAY..BIRTHDAY + 6, limit, None).await.unwrap();
+    let next = BIRTHDAY + if version == 2 { 2 } else { 4 };
+    let predecessor = blocks.last().unwrap();
+    assert_eq!(predecessor.height() + 1, next);
+    let range = next..BIRTHDAY + 6;
+    let prefetch = source.start_prefetch(range.clone(), limit, predecessor.hash()).await.unwrap();
+    assert!(!prefetch.matches(&range, None, Some(predecessor.hash())));
+    let (_, following, _) = source.download(range, limit, Some(prefetch)).await.unwrap();
+    assert_eq!(following.first().unwrap().height(), next);
+    assert_eq!(following.last().unwrap().height(), next + 1);
+
     let rpc = HistoryRpc::default();
     wallet.client = super::CompactTxStreamerClient::new(rpc.clone());
     let first = Box::pin(wallet.prepare_sync_batch(Some(3), false))
@@ -1488,18 +1653,18 @@ async fn check_cdn_history_and_rpc_tail(version: u8) {
     *wallet.db.write().await = restored;
     wallet.compact_block_cdn = Some(CompactBlockCdnConfig::new(format!("{base_url}/corrupt"), None, None, None).unwrap());
     let requests_before_corrupt_chunk = rpc.2.load(std::sync::atomic::Ordering::Relaxed);
-    assert!(Box::pin(wallet.prepare_historical_batch(3, false, true, None)).await.unwrap().is_none());
+    assert!(Box::pin(wallet.prepare_historical_batch(Some(3), false, true, None)).await.unwrap().is_none());
     assert_eq!(wallet.db.read().await.get_block_hash(BIRTHDAY).unwrap(), None);
     assert_eq!(rpc.2.load(std::sync::atomic::Ordering::Relaxed), requests_before_corrupt_chunk);
 
     if version == 2 {
         wallet.compact_block_cdn = Some(CompactBlockCdnConfig::new(format!("{base_url}/corrupt"), None, None, None).unwrap());
-        Box::pin(wallet.prepare_historical_batch(2, false, true, None))
+        Box::pin(wallet.prepare_historical_batch(Some(2), false, true, None))
             .await
             .unwrap()
             .expect("the first batch can commit while prefetching a corrupt successor");
         assert_eq!(wallet.db.read().await.get_block_hash(BIRTHDAY + 1).unwrap(), Some(BlockHash([2; 32])));
-        assert!(Box::pin(wallet.prepare_historical_batch(2, false, true, None)).await.unwrap().is_none());
+        assert!(Box::pin(wallet.prepare_historical_batch(Some(2), false, true, None)).await.unwrap().is_none());
         assert_eq!(wallet.db.read().await.get_block_hash(BIRTHDAY + 2).unwrap(), None);
         assert_eq!(rpc.2.load(std::sync::atomic::Ordering::Relaxed), requests_before_corrupt_chunk);
     }
@@ -1544,16 +1709,130 @@ async fn bonsai_status_follows_network_activation_and_pq_service() {
 }
 
 #[cfg(feature = "bonsai")]
+#[tokio::test]
+async fn ironwood_payment_uses_only_retained_checkpoints_on_the_verified_chain() {
+    use incrementalmerkletree::frontier::Frontier;
+    use zcash_client_backend::data_api::chain::{BlockCache, scan_cached_blocks};
+
+    let network = Network::TestNetwork;
+    let start = super::nu8_activation_height(network).unwrap();
+    let mut tree = Frontier::empty();
+    tree.append(orchard::tree::MerkleHashOrchard::from_bytes(&[42; 32]).unwrap());
+    let expected = tree.root().to_bytes();
+    let chain = ChainState::new(start, BlockHash([1; 32]), Frontier::empty(), Frontier::empty(), tree);
+    let birthday = AccountBirthday::from_parts(chain.clone(), None);
+    let mut db = MemoryWalletDb::new(network, super::PRUNING_DEPTH);
+    let ufvk = UnifiedSpendingKey::from_seed(&network, &[42; 32], zip32::AccountId::ZERO)
+        .unwrap()
+        .to_unified_full_viewing_key();
+    db.import_account_ufvk("anchor", &ufvk, &birthday, AccountPurpose::ViewOnly, None).unwrap();
+    db.update_chain_tip(start + 2).unwrap();
+    let cache = super::MemBlockCache::new();
+    let mut blocks = vec![empty_range_block(start + 1, 2, 1), empty_range_block(start + 2, 3, 2)];
+    for block in &mut blocks {
+        block.chain_metadata.as_mut().unwrap().ironwood_commitment_tree_size = 1;
+    }
+    cache.insert(blocks).await.unwrap();
+    scan_cached_blocks(&network, &cache, &mut db, start + 1, &chain, 2).unwrap();
+    let primary = HistoryRpc::default();
+    let backup = HistoryRpc::default();
+    let mut wallet = Wallet::new(db, primary.clone(), network).unwrap();
+    wallet.set_lightwalletd_options(vec![backup.clone()], Duration::from_secs(1), Duration::from_secs(1), vec![]);
+    let ready = |rpc: &HistoryRpc, offset: u8| {
+        let height = start + u32::from(offset);
+        let info = service::LightdInfo {
+            chain_name: "test".into(),
+            block_height: height.into(),
+            consensus_branch_id: format!("{:08x}", u32::from(BranchId::Nu8)),
+            pq_transparent_support: true,
+            ..Default::default()
+        };
+        rpc.reply("/GetLightdInfo", vec![info]);
+        rpc.reply("/GetBlock", vec![empty_range_block(height, offset + 1, offset)]);
+        rpc.reply("/GetAddressUtxos", vec![service::GetAddressUtxosReplyList::default()]);
+        rpc.reply::<service::RawTransaction>("/GetTaddressTransactions", vec![]);
+    };
+    ready(&primary, 1);
+    ready(&backup, 2);
+    let (height, verified) = wallet.with_bonsai_scanned_read(true, async |_, height| Ok(height)).await.unwrap();
+    assert_eq!(height, u32::from(start + 2));
+
+    // A concurrent sync can move the shared preference between the final read and broadcast.
+    backup.fail::<service::BlockId>("/GetLatestBlock", tonic::Status::unavailable("offline"));
+    primary.reply(
+        "/GetLatestBlock",
+        vec![service::BlockId {
+            height: (start + 2).into(),
+            ..Default::default()
+        }],
+    );
+    assert_eq!(wallet.get_latest_block_height().await.unwrap(), u64::from(start + 2));
+    let bounded = super::BroadcastPolicy {
+        max_endpoints: 1.try_into().unwrap(),
+    };
+    for policy in [None, Some(bounded)] {
+        if policy.is_some() {
+            backup.reply(
+                "/GetLightdInfo",
+                vec![service::LightdInfo {
+                    chain_name: "test".into(),
+                    ..Default::default()
+                }],
+            );
+        }
+        backup.reply("/SendTransaction", vec![service::SendResponse::default()]);
+        let response = wallet
+            .submit_to_lightwalletd(service::RawTransaction::default(), true, Some(verified), policy)
+            .await
+            .unwrap();
+        assert_eq!(response.error_code, 0);
+        assert!(backup.0.lock().unwrap().is_empty());
+    }
+
+    ready(&primary, 1);
+    primary.fail::<service::GetAddressUtxosReplyList>("/GetAddressUtxos", tonic::Status::deadline_exceeded("timeout"));
+    ready(&backup, 1);
+    backup.reply("/GetAddressUtxos", vec![service::GetAddressUtxosReplyList::default()]);
+    let (height, _) = wallet
+        .with_bonsai_scanned_read(true, async |mut client, height| {
+            client.get_address_utxos(service::GetAddressUtxosArg::default()).await?;
+            Ok(height)
+        })
+        .await
+        .unwrap();
+    assert_eq!(height, u32::from(start + 1));
+    assert!(backup.0.lock().unwrap().is_empty());
+    assert!(primary.0.lock().unwrap().is_empty());
+
+    wallet.db.write().await.update_chain_tip(start + 3).unwrap();
+    ready(&primary, 1);
+    ready(&backup, 1);
+    let result = wallet.with_bonsai_scanned_read(true, async |_, height| Ok(height)).await;
+    assert!(matches!(result, Err(super::Error::IronwoodAnchorUnavailable)));
+
+    let anchor = async |height, hash: u8| wallet.bonsai_ironwood_anchor(height, &hex::encode([hash; 32])).await;
+    assert_eq!(anchor(start + 1, 2).await.unwrap().to_bytes(), expected);
+    assert!(matches!(anchor(start + 1, 99).await, Err(super::Error::BonsaiQuoteChanged)));
+    let truncate = async |height| {
+        let mut db = wallet.db.write().await;
+        assert_eq!(db.with_ironwood_tree_mut(|tree| tree.truncate_to_checkpoint(&height)).unwrap(), Some(true));
+    };
+    truncate(start + 1).await;
+    assert_eq!(anchor(start + 2, 3).await.unwrap().to_bytes(), expected);
+    truncate(start).await;
+    assert!(matches!(anchor(start + 2, 3).await, Err(super::Error::IronwoodAnchorUnavailable)));
+}
+
+#[cfg(feature = "bonsai")]
 async fn check_bonsai_status(network: Network, chain_name: &str) {
     use super::BonsaiStatus;
     use zcash_client_backend::data_api::chain::BlockCache;
 
     let activation = match network {
         Network::TestNetwork => BlockHeight::from_u32(4_726_000),
-        Network::MainNetwork => network.activation_height(NetworkUpgrade::Nu7).unwrap() + 100,
+        Network::MainNetwork => BlockHeight::from_u32(3_685_000),
     };
     let primary = HistoryRpc::default();
-    let backup = HistoryRpc::default();
     let mut wallet = Wallet::new(MemoryWalletDb::new(network, 100), primary.clone(), network).unwrap();
     let ufvk = UnifiedSpendingKey::from_seed(&network, &[42; 32], zip32::AccountId::ZERO)
         .unwrap()
@@ -1572,11 +1851,6 @@ async fn check_bonsai_status(network: Network, chain_name: &str) {
         .await
         .unwrap();
     wallet.db.write().await.update_chain_tip(activation - 1).unwrap();
-    let use_backup = matches!(network, Network::MainNetwork);
-    if use_backup {
-        assert_eq!(wallet.bonsai_status().await, BonsaiStatus::Unknown);
-        wallet.set_lightwalletd_options(vec![backup.clone()], Duration::from_secs(1), Duration::from_secs(1), vec![vec![0], vec![1]]);
-    }
 
     let info = |height: BlockHeight, branch, pq| service::LightdInfo {
         chain_name: chain_name.into(),
@@ -1587,18 +1861,31 @@ async fn check_bonsai_status(network: Network, chain_name: &str) {
         pq_transparent_support: pq,
         ..Default::default()
     };
-    if use_backup {
-        let scheduled = info(activation - 1, BranchId::Nu7, true);
-        primary.reply("/GetLightdInfo", vec![scheduled.clone()]);
-        primary.reply("/GetLightdInfo", vec![scheduled.clone()]);
-        backup.reply("/GetLightdInfo", vec![scheduled]);
-    }
     assert_eq!(wallet.bonsai_status().await, BonsaiStatus::Inactive);
 
-    if use_backup {
-        primary.reply("/GetLightdInfo", vec![info(activation, BranchId::Nu8, true)]);
-        assert_eq!(wallet.bonsai_status().await, BonsaiStatus::Unknown);
+    // The account exists but no blocks have been scanned yet.
+    primary.reply("/GetLightdInfo", vec![info(activation - 1, BranchId::Nu7, true)]);
+    assert!(matches!(wallet.bonsai_receive_height(0).await, Err(super::Error::BonsaiInactive)));
+    for (pq, matches) in [(true, false), (false, true), (true, true)] {
+        primary.reply("/GetLightdInfo", vec![info(activation, BranchId::Nu8, pq)]);
+        primary.reply("/GetBlock", vec![after.clone()]);
+        let checkpoint = if matches { after.clone() } else { empty_range_block(activation, 99, 2) };
+        if pq {
+            primary.reply("/GetAddressUtxos", vec![service::GetAddressUtxosReplyList::default()]);
+            primary.reply::<service::RawTransaction>("/GetTaddressTransactions", vec![]);
+        }
+        primary.reply("/GetBlock", vec![checkpoint]);
+        let result = wallet.bonsai_receive_height(0).await;
+        if !matches {
+            assert!(matches!(result, Err(super::Error::BonsaiActivationUnknown)));
+        } else if !pq {
+            assert!(matches!(result, Err(super::Error::BonsaiPqUnavailable)));
+        } else {
+            assert_eq!(result.unwrap(), activation);
+        }
     }
+    assert!(wallet.bonsai_checkpoint.lock().unwrap().is_none());
+    assert!(matches!(wallet.bonsai_receive_height(1).await, Err(super::Error::BonsaiInactive)));
 
     {
         let mut db = wallet.db.write().await;
@@ -1608,28 +1895,20 @@ async fn check_bonsai_status(network: Network, chain_name: &str) {
         let anchor = ChainState::empty(activation - 2, BlockHash([1; 32]));
         zcash_client_backend::data_api::chain::scan_cached_blocks(&network, &cache, &mut *db, activation - 1, &anchor, 2).unwrap();
     }
-    if !use_backup {
-        let mut wrong_network = info(activation, BranchId::Nu8, true);
-        wrong_network.chain_name = "main".into();
-        primary.reply("/GetLightdInfo", vec![wrong_network]);
-        assert_eq!(wallet.bonsai_status().await, BonsaiStatus::Unknown);
-        primary.reply("/GetLightdInfo", vec![info(activation - 1, BranchId::Nu7, true)]);
-        assert_eq!(wallet.bonsai_status().await, BonsaiStatus::Unknown);
+    let mut wrong_network = info(activation, BranchId::Nu8, true);
+    wrong_network.chain_name = match network {
+        Network::MainNetwork => "test",
+        Network::TestNetwork => "main",
     }
-    let queue_unverified_tip = || {
-        let ahead = info(activation + 1, BranchId::Nu8, true);
-        primary.reply("/GetLightdInfo", vec![ahead.clone()]);
-        primary.reply("/GetBlock", vec![after.clone()]);
-        primary.reply("/GetLightdInfo", vec![ahead.clone()]);
-        backup.reply("/GetLightdInfo", vec![ahead]);
-    };
-    if use_backup {
-        queue_unverified_tip();
-        assert_eq!(wallet.bonsai_status().await, BonsaiStatus::Unknown);
-    }
+    .into();
+    primary.reply("/GetLightdInfo", vec![wrong_network.clone()]);
+    assert_eq!(wallet.bonsai_status().await, BonsaiStatus::Unknown);
+    primary.reply("/GetLightdInfo", vec![info(activation - 1, BranchId::Nu7, true)]);
+    assert_eq!(wallet.bonsai_status().await, BonsaiStatus::Unknown);
 
     for (lead, pq, matches, expected) in [
-        (if use_backup { 0 } else { 5 }, true, true, BonsaiStatus::Ready(activation)),
+        (0, true, true, BonsaiStatus::Ready(activation)),
+        (5, true, true, BonsaiStatus::Ready(activation)),
         (0, false, true, BonsaiStatus::PqUnavailable),
         (0, true, false, BonsaiStatus::Unknown),
         (1, true, true, BonsaiStatus::Ready(activation)),
@@ -1637,32 +1916,74 @@ async fn check_bonsai_status(network: Network, chain_name: &str) {
         (1, false, true, BonsaiStatus::PqUnavailable),
     ] {
         let primary_info = info(activation + lead, BranchId::Nu8, pq);
-        primary.reply("/GetLightdInfo", vec![primary_info.clone()]);
+        primary.reply("/GetLightdInfo", vec![primary_info]);
         let checkpoint = if matches { after.clone() } else { empty_range_block(activation, 99, 2) };
-        if use_backup {
-            primary.reply("/GetBlock", vec![after.clone()]);
-            primary.reply("/GetLightdInfo", vec![primary_info]);
-            primary.reply("/GetBlock", vec![after.clone()]);
-            backup.reply("/GetLightdInfo", vec![info(activation + lead, BranchId::Nu8, true)]);
-            backup.reply("/GetBlock", vec![checkpoint]);
-        } else {
-            primary.reply("/GetBlock", vec![checkpoint]);
-        }
+        primary.reply("/GetBlock", vec![checkpoint]);
         if matches && pq {
             primary.reply("/GetAddressUtxos", vec![service::GetAddressUtxosReplyList::default()]);
             primary.reply::<service::RawTransaction>("/GetTaddressTransactions", vec![]);
         }
         assert_eq!(wallet.bonsai_status().await, expected);
     }
-    if use_backup {
-        primary.reply("/GetLightdInfo", vec![info(activation + 2, BranchId::Nu8, true)]);
-        assert_eq!(wallet.bonsai_status().await, BonsaiStatus::Unknown);
-        wallet.set_lightwalletd_options(vec![backup.clone()], Duration::from_secs(1), Duration::from_secs(1), vec![vec![0], vec![1]]);
-        queue_unverified_tip();
-        assert_eq!(wallet.bonsai_status().await, BonsaiStatus::Unknown);
-    }
-    assert!(primary.0.lock().unwrap().is_empty());
+    let secondary = HistoryRpc::default();
+    let fork = HistoryRpc::default();
+    let backup = HistoryRpc::default();
+    wallet.set_lightwalletd_options(
+        vec![secondary.clone(), fork.clone(), backup.clone()],
+        Duration::from_secs(1),
+        Duration::from_secs(1),
+        vec![],
+    );
+    primary.reply("/GetLightdInfo", vec![info(activation, BranchId::Nu8, false)]);
+    primary.reply("/GetBlock", vec![after.clone()]);
+    secondary.reply("/GetLightdInfo", vec![wrong_network]);
+    fork.reply("/GetLightdInfo", vec![info(activation, BranchId::Nu8, true)]);
+    fork.reply("/GetBlock", vec![empty_range_block(activation, 99, 2)]);
+    let ready = |rpc: &HistoryRpc| {
+        rpc.reply("/GetLightdInfo", vec![info(activation, BranchId::Nu8, true)]);
+        rpc.reply("/GetBlock", vec![after.clone()]);
+        rpc.reply("/GetAddressUtxos", vec![service::GetAddressUtxosReplyList::default()]);
+        rpc.reply::<service::RawTransaction>("/GetTaddressTransactions", vec![]);
+    };
+    ready(&backup);
+    assert_eq!(wallet.bonsai_status().await, BonsaiStatus::Ready(activation));
+    assert!(secondary.0.lock().unwrap().is_empty());
+    assert!(fork.0.lock().unwrap().is_empty());
     assert!(backup.0.lock().unwrap().is_empty());
+
+    ready(&backup);
+    backup.fail::<service::GetAddressUtxosReplyList>("/GetAddressUtxos", tonic::Status::deadline_exceeded("UTXO read timed out"));
+    ready(&primary);
+    primary.reply("/GetAddressUtxos", vec![service::GetAddressUtxosReplyList::default()]);
+    let read = async || {
+        wallet
+            .with_bonsai_read(async |mut client, height| {
+                client.get_address_utxos(service::GetAddressUtxosArg::default()).await?;
+                Ok(height)
+            })
+            .await
+    };
+    assert_eq!(read().await.unwrap(), u32::from(activation));
+    assert!(backup.0.lock().unwrap().is_empty());
+    assert!(primary.0.lock().unwrap().is_empty());
+
+    ready(&primary);
+    let result = wallet.with_bonsai_read(async |_, _| Err::<(), _>(super::Error::BonsaiQuoteChanged)).await;
+    assert!(matches!(result, Err(super::Error::BonsaiQuoteChanged)));
+    assert!(primary.0.lock().unwrap().is_empty());
+
+    ready(&primary);
+    let result = wallet
+        .with_bonsai_read(async |_, _| Err::<(), _>(tonic::Status::internal("invalid response").into()))
+        .await;
+    assert!(matches!(result, Err(super::Error::Grpc(status)) if status.code() == tonic::Code::Internal));
+
+    ready(&primary);
+    primary.reply::<service::GetAddressUtxosReplyList>("/GetAddressUtxos", vec![]);
+    ready(&secondary);
+    secondary.reply("/GetAddressUtxos", vec![service::GetAddressUtxosReplyList::default()]);
+    assert_eq!(read().await.unwrap(), u32::from(activation));
+    assert!(secondary.0.lock().unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -1736,6 +2057,7 @@ async fn rescan_range_needs_an_account_and_a_chain_tip() {
         transparent_history_lock: Default::default(),
         zero_indexer_clients: vec![],
         zero_indexer_send_timeout: super::DEFAULT_ZERO_INDEXER_SEND_TIMEOUT,
+        broadcast_policy: Default::default(),
         network: Network::MainNetwork,
         confirmations_policy: zcash_client_backend::data_api::wallet::ConfirmationsPolicy::default(),
         compact_block_cdn: None,
@@ -1777,6 +2099,7 @@ async fn rescan_range_needs_an_account_and_a_chain_tip() {
         transparent_history_lock: Default::default(),
         zero_indexer_clients: vec![],
         zero_indexer_send_timeout: super::DEFAULT_ZERO_INDEXER_SEND_TIMEOUT,
+        broadcast_policy: Default::default(),
         network,
         confirmations_policy: zcash_client_backend::data_api::wallet::ConfirmationsPolicy::default(),
         compact_block_cdn: None,
@@ -1939,6 +2262,7 @@ async fn an_unfinished_history_refuses_transparent_inputs() {
         transparent_history_lock: Default::default(),
         zero_indexer_clients: vec![],
         zero_indexer_send_timeout: super::DEFAULT_ZERO_INDEXER_SEND_TIMEOUT,
+        broadcast_policy: Default::default(),
         network: wallet.network,
         confirmations_policy: zcash_client_backend::data_api::wallet::ConfirmationsPolicy::default(),
         compact_block_cdn: None,
@@ -2201,6 +2525,7 @@ async fn snapshot_restore_keeps_pending_requests_retryable() {
         transparent_history_lock: Default::default(),
         zero_indexer_clients: vec![],
         zero_indexer_send_timeout: super::DEFAULT_ZERO_INDEXER_SEND_TIMEOUT,
+        broadcast_policy: Default::default(),
         network: wallet.network,
         confirmations_policy: zcash_client_backend::data_api::wallet::ConfirmationsPolicy::default(),
         compact_block_cdn: None,

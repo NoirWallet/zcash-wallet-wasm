@@ -105,6 +105,8 @@ pub enum Error {
     BonsaiActivationUnknown,
     #[error("The selected Lightwalletd cannot serve Bonsai queries.")]
     BonsaiPqUnavailable,
+    #[error("Sync the Ironwood commitment tree before sending.")]
+    IronwoodAnchorUnavailable,
     #[error("The Bonsai discovery checkpoint is no longer on the indexed chain. Restart discovery.")]
     BonsaiDiscoveryReorg,
     #[error("Failed to prove Pczt: {0}")]
@@ -151,6 +153,7 @@ fn javascript_error_name(error: &Error) -> Option<&'static str> {
         Error::BonsaiInactive => Some("BonsaiInactive"),
         Error::BonsaiActivationUnknown => Some("BonsaiActivationUnknown"),
         Error::BonsaiPqUnavailable => Some("BonsaiPqUnavailable"),
+        Error::IronwoodAnchorUnavailable => Some("IronwoodAnchorUnavailable"),
         Error::BonsaiDiscoveryReorg => Some("BonsaiDiscoveryReorg"),
         _ => None,
     }
