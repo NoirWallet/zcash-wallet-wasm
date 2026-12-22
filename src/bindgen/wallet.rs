@@ -425,6 +425,18 @@ impl WebWallet {
         receiver: &crate::bindgen::bonsai::read_utxos::ReceiverAddress,
         height: u32,
     ) -> Result<crate::bindgen::bonsai::read_utxos::ReceiverFunds, Error> {
+        let coins = self.bonsai_validated_utxos(client, receiver, height).await?;
+        let db = self.inner.db.read().await;
+        crate::bindgen::bonsai::read_utxos::receiver_funds(&db, self.inner.query_confirmations_policy(), height, &coins)
+    }
+
+    #[cfg(feature = "bonsai")]
+    async fn bonsai_validated_utxos(
+        &self,
+        client: &mut CompactTxStreamerClient<Client>,
+        receiver: &crate::bindgen::bonsai::read_utxos::ReceiverAddress,
+        height: u32,
+    ) -> Result<Vec<crate::bindgen::bonsai::read_utxos::BonsaiUtxo>, Error> {
         use crate::bindgen::bonsai::read_utxos;
         use zcash_client_backend::proto::service::TxFilter;
         use zcash_primitives::transaction::Transaction;
@@ -448,8 +460,7 @@ impl WebWallet {
             }
             read_utxos::validate_prevout(coin, receiver, &tx, raw.height)?;
         }
-        let db = self.inner.db.read().await;
-        read_utxos::receiver_funds(&db, self.inner.query_confirmations_policy(), height, &coins)
+        Ok(coins)
     }
 
     #[cfg(feature = "bonsai")]
@@ -1445,6 +1456,40 @@ macro_rules! impl_web_wallet {
                     .await
                     .put_bonsai_receivers(account_id.into(), [(receiver_index, address.clone())].into())?;
                 Ok(address)
+            }
+
+            /// Check all vault inputs against one scanned chain snapshot, including local reservations.
+            #[cfg(feature = "bonsai")]
+            pub async fn verify_bonsai_vault_payment(
+                &self,
+                proposal: &crate::bindgen::bonsai::multisig::payment::BonsaiVaultProposal,
+                request: &[u8],
+            ) -> Result<u32, Error> {
+                use crate::bindgen::bonsai::read_utxos::{parse_receiver, receiver_funds};
+                if !matches!(self.inner.network, crate::Network::TestNetwork) {
+                    return Err(Error::InvalidAddress);
+                }
+                let sources = proposal.sources(request)?;
+                self.inner.with_bonsai_read(async |mut client, height| {
+                    let before = self.bonsai_block_hash(&mut client, height).await?;
+                    let mut available = std::collections::BTreeMap::new();
+                    for (&index, address) in &sources {
+                        let receiver = parse_receiver(self.inner.network, address)?;
+                        available.insert(index, self.bonsai_validated_utxos(&mut client, &receiver, height).await?);
+                    }
+                    if self.bonsai_block_hash(&mut client, height).await? != before {
+                        return Err(Error::BonsaiQuoteChanged);
+                    }
+                    let db = self.inner.db.read().await;
+                    if db.block_metadata(height.into())?.is_none_or(|block| hex::encode(block.block_hash().0) != before) {
+                        return Err(Error::BonsaiQuoteChanged);
+                    }
+                    for coins in available.values_mut() {
+                        *coins = receiver_funds(&db, self.inner.query_confirmations_policy(), height, coins)?.spendable;
+                    }
+                    proposal.check_spendable(height, &available)?;
+                    Ok(height)
+                }).await
             }
 
             /// Read the balance of one receiver using this wallet's confirmation policy.

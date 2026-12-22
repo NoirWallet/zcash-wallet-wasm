@@ -480,8 +480,8 @@ mod tests {
         assert_eq!(updated.address(1, &new_hash).unwrap(), other.address(1, &new_hash).unwrap());
     }
 
-    #[test]
-    fn two_devices_review_and_authorize_every_input_of_one_v7_payment() {
+    #[tokio::test]
+    async fn two_devices_review_and_authorize_every_input_of_one_v7_payment() {
         use zakura_bonsai_primitives::transaction::{
             Authorized, Transaction, TransactionData,
             v7::{PqParts, PqTxIn, PqTxOut, V7Fields},
@@ -529,6 +529,17 @@ mod tests {
         let proposal = build(&alice, 1_500_000);
         let request = proposal.pczt_bytes().unwrap();
         let fee = proposal.fee();
+        #[cfg(all(feature = "native-sdk", not(target_arch = "wasm32")))]
+        {
+            let review = proposal.review(&request).unwrap();
+            assert_eq!(review["recipient"], recipient);
+            assert_eq!(review["amountZats"], "1500000");
+            assert_eq!(review["changeAddress"], alice.address(1, &hash).unwrap());
+            assert_eq!(review["changeZats"], "460000");
+            assert_eq!(review["feeZats"], "40000");
+            assert!(build(&carol, 1_500_001).review(&request).is_err());
+        }
+        check_vault_inputs(&proposal, &request, funding.txid().as_ref());
         // Two ZIP 48 2-of-3 inputs of 15,806 bytes cost 40 logical actions.
         assert_eq!(fee, 40_000);
         assert_eq!(fee + proposal.change(), 500_000);
@@ -542,6 +553,37 @@ mod tests {
         assert!(build(&alice, 1_500_000).finalize(&[2, 0], &replies).is_err());
         replies[..2 * bonsai::SIGNATURE_BYTES].rotate_left(bonsai::SIGNATURE_BYTES);
         let signed = build(&alice, 1_500_000).finalize(&[2, 0], &replies).unwrap();
+        let alice_copy = {
+            let stored = alice.initial_usage().unwrap();
+            let db = rusqlite::Connection::open_in_memory().unwrap();
+            db.execute("CREATE TABLE usage (id TEXT PRIMARY KEY, data BLOB NOT NULL)", []).unwrap();
+            db.execute("INSERT INTO usage VALUES (?, ?)", rusqlite::params![alice.usage_key(), stored])
+                .unwrap();
+            let persist = async |key: &str, previous: &[u8], next: &[u8]| {
+                db.execute("UPDATE usage SET data = ? WHERE id = ? AND data = ?", rusqlite::params![next, key, previous])
+                    .unwrap()
+                    == 1
+            };
+            let sign = async |state: &[u8]| build(&alice, 1_500_000).sign_pczt_with_store(PHRASE, "a", &request, fee, state, persist).await;
+            assert!(sign(&carol.initial_usage().unwrap()).await.is_err());
+            let copy = sign(&stored).await.unwrap();
+            assert!(sign(&stored).await.is_err());
+            copy
+        };
+        let carol_copy = build(&carol, 1_500_000).sign_pczt(PHRASE, "c", &request, fee, &[2, 2]).unwrap();
+        let combine = |a: &[u8], b: &[u8]| build(&alice, 1_500_000).finalize_pczt(a, b, None);
+        // Independently signed and serialized by zakura-pczt 0.2.0-rc.9 with zakura-pq-keys 0.2.0-rc.11.
+        use sha2::{Digest, Sha256};
+        assert_eq!(
+            hex::encode(Sha256::digest(&alice_copy)),
+            "7f87e65ab1519b42171c93e236775c1128db49f502e7368583aef1745c04b456"
+        );
+        assert_eq!(combine(&carol_copy, &alice_copy).unwrap(), signed);
+        assert!(combine(&alice_copy, &alice_copy).is_err());
+        assert!(combine(&alice_copy, &carol_copy[..carol_copy.len() - 1]).is_err());
+        let mut modified = carol_copy.clone();
+        *modified.last_mut().unwrap() ^= 1;
+        assert!(combine(&alice_copy, &modified).is_err());
         let tx = Transaction::read(signed.as_slice(), BranchId::Nu8).unwrap();
         let verifier = tx.prepare_pq_inputs(&[], &coins).unwrap();
         verifier.verify(0).unwrap();
@@ -555,6 +597,34 @@ mod tests {
         assert_eq!(u64::from(outputs[0].value()), 1_500_000);
         assert_eq!(outputs[1].commitment(), coins[1].commitment());
         assert_eq!(u64::from(outputs[1].value()), 500_000 - fee);
+    }
+
+    fn check_vault_inputs(proposal: &payment::BonsaiVaultProposal, request: &[u8], txid: &[u8; 32]) {
+        use super::super::read_utxos::validate_replies;
+        use zcash_client_backend::proto::service::{GetAddressUtxosReply, PqOutputData};
+        let mut spendable = std::collections::BTreeMap::new();
+        let tip = 4_726_200;
+        for (index, address) in proposal.sources(request).unwrap() {
+            let receiver = parse_receiver(Network::TestNetwork, &address).unwrap();
+            let reply = GetAddressUtxosReply {
+                address,
+                txid: txid.to_vec(),
+                index: index as i32,
+                height: u64::from(tip - 10),
+                value_zat: 1_000_000,
+                pq: Some(PqOutputData {
+                    format: 0,
+                    scheme: 1,
+                    commitment: receiver.receiver.commitment().to_vec(),
+                }),
+                ..Default::default()
+            };
+            spendable.insert(index, validate_replies(&receiver, tip, vec![reply]).unwrap());
+        }
+        proposal.check_spendable(tip, &spendable).unwrap();
+        assert!(proposal.check_spendable(tip + 1000, &spendable).is_err());
+        spendable.remove(&1);
+        assert!(proposal.check_spendable(tip, &spendable).is_err());
     }
 
     #[test]

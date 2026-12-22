@@ -184,10 +184,58 @@ impl BonsaiVaultProposal {
             .map_or(0, |output| u64::from(output.txout().value()))
     }
 
-    /// The pinned PCZT codec predates ZIP 374's variable-length key paths. Emit only the
-    /// unsigned PQ template built above, with every ZIP 48 origin in public-key order.
+    /// Unsigned request with every ZIP 48 origin in public-key order.
     pub fn pczt_bytes(&self) -> Result<Vec<u8>, Error> {
+        Ok(self.encode()?.bytes)
+    }
+
+    /// Each one-based usage number must be reserved durably for its key before calling.
+    /// The host counts signatures across retries, copies and recovery of the seed.
+    pub fn sign(mut self, phrase: &str, passphrase: &str, request: &[u8], approved_fee: u64, reserved_uses: &[u32]) -> Result<Vec<u8>, Error> {
+        self.authorize(phrase, passphrase, request, approved_fee, reserved_uses)?;
+        Ok(self
+            .pczt
+            .pq_transparent()
+            .inputs()
+            .iter()
+            .flat_map(|input| input.partial_signatures().values().flatten().copied())
+            .collect())
+    }
+
+    /// Return one signed PCZT copy. The same durable usage reservations as sign are required.
+    pub fn sign_pczt(mut self, phrase: &str, passphrase: &str, request: &[u8], approved_fee: u64, reserved_uses: &[u32]) -> Result<Vec<u8>, Error> {
+        self.authorize(phrase, passphrase, request, approved_fee, reserved_uses)?;
+        Ok(self.encode()?.bytes)
+    }
+
+    /// Accept one complete PCZT copy per signing device in any order.
+    pub fn finalize_pczt(self, first: &[u8], second: &[u8], third: Option<Vec<u8>>) -> Result<Vec<u8>, Error> {
+        if self.vault.threshold() != 2 + u8::from(third.is_some()) {
+            return Err(invalid());
+        }
+        let unsigned = self.encode()?;
+        let mut slots = Vec::new();
+        let mut signatures = Vec::new();
+        for reply in [Some(first), Some(second), third.as_deref()].into_iter().flatten() {
+            slots.push(self.read_reply(&unsigned, reply, &mut signatures)?);
+        }
+        self.finalize(&slots, &signatures)
+    }
+}
+
+mod review;
+mod usage;
+
+struct EncodedProposal {
+    bytes: Vec<u8>,
+    signature_offsets: Vec<usize>,
+}
+
+impl BonsaiVaultProposal {
+    // The pinned PCZT codec predates ZIP 374's variable-length key paths.
+    fn encode(&self) -> Result<EncodedProposal, Error> {
         let bundle = self.pczt.pq_transparent();
+        let mut signature_offsets = Vec::with_capacity(self.indices.len());
         let mut bytes = b"PCZT\x03\0\0\0".to_vec();
         bytes.extend(postcard::to_allocvec(self.pczt.global()).map_err(failed)?);
         bytes.extend([1, 0, 0]); // Transparent bundle, empty legacy inputs and outputs.
@@ -207,10 +255,15 @@ impl BonsaiVaultProposal {
                     coin.scheme(),
                     coin.commitment(),
                     input.body(),
-                    0u8,
                 ))
                 .map_err(failed)?,
             );
+            signature_offsets.push(bytes.len());
+            bytes.push(input.partial_signatures().len() as u8);
+            for (public_key, signature) in input.partial_signatures() {
+                bytes.extend_from_slice(public_key);
+                bytes.extend_from_slice(signature);
+            }
             let mut origins = BTreeMap::new();
             for batch in self.vault.policy.batches() {
                 origins.insert(batch.key(index).ok_or_else(invalid)?, origin(batch, index));
@@ -229,20 +282,48 @@ impl BonsaiVaultProposal {
             bytes.extend([0; 4]); // No body, key origins, user address or proprietary fields.
         }
         bytes.extend([0; 3]); // No Sapling, Orchard or Ironwood bundles.
-        Ok(bytes)
+        Ok(EncodedProposal { bytes, signature_offsets })
     }
 
-    /// Each one-based usage number must be reserved durably for its key before calling.
-    /// The host counts signatures across retries, copies and recovery of the seed.
-    pub fn sign(self, phrase: &str, passphrase: &str, request: &[u8], approved_fee: u64, reserved_uses: &[u32]) -> Result<Vec<u8>, Error> {
-        if approved_fee != self.fee() || reserved_uses.len() != self.indices.len() || self.pczt_bytes()? != request {
+    // A reply can only replace each empty signature map with one fixed-width entry.
+    // The local encoding determines all offsets, so no length from the peer is trusted.
+    fn read_reply(&self, unsigned: &EncodedProposal, mut reply: &[u8], signatures: &mut Vec<u8>) -> Result<u8, Error> {
+        let mut cursor = 0;
+        let mut device = None;
+        for (&offset, &index) in unsigned.signature_offsets.iter().zip(&self.indices) {
+            let entry = reply
+                .strip_prefix(&unsigned.bytes[cursor..offset])
+                .and_then(|b| b.strip_prefix(&[1]))
+                .ok_or_else(invalid)?;
+            let (key, rest) = entry.split_at_checked(bonsai::PUBLIC_KEY_BYTES).ok_or_else(invalid)?;
+            let (signature, tail) = rest.split_at_checked(bonsai::SIGNATURE_BYTES).ok_or_else(invalid)?;
+            let slot = self
+                .vault
+                .policy
+                .batches()
+                .iter()
+                .position(|batch| batch.key(index).is_some_and(|expected| expected == key))
+                .ok_or_else(invalid)?;
+            if device.replace(slot).is_some_and(|previous| previous != slot) {
+                return Err(invalid());
+            }
+            signatures.extend_from_slice(signature);
+            reply = tail;
+            cursor = offset + 1;
+        }
+        if reply != &unsigned.bytes[cursor..] {
+            return Err(invalid());
+        }
+        device.map(|slot| slot as u8).ok_or_else(invalid)
+    }
+
+    fn authorize(&mut self, phrase: &str, passphrase: &str, request: &[u8], approved_fee: u64, reserved_uses: &[u32]) -> Result<(), Error> {
+        self.check_request(request)?;
+        if approved_fee != self.fee() || reserved_uses.len() != self.indices.len() {
             return Err(invalid());
         }
         let local = &self.vault.policy.batches()[self.vault.policy.own_cosigner()];
-        let limit = match local.profile() {
-            PqProfile::Regular => 1 << 21,
-            PqProfile::HighVolume => 1 << 28,
-        };
+        let limit = usage::limit(local.profile());
         let mut previous = BTreeMap::new();
         for (&index, &usage) in self.indices.iter().zip(reserved_uses) {
             if usage == 0 || usage > limit || previous.insert(index.index(), usage).is_some_and(|old| usage <= old) {
@@ -250,29 +331,30 @@ impl BonsaiVaultProposal {
             }
         }
         let seed = mnemonic_seed(phrase, passphrase)?;
-        let mut pczt = self.pczt;
-        let mut signatures = vec![0; self.indices.len() * bonsai::SIGNATURE_BYTES];
-        pczt.sign_bonsai(|req| {
-            let n = req.pq_input();
-            let index = self.indices[n];
-            if req.public_key() != local.key(index).ok_or_else(invalid)? {
-                return Ok::<_, Error>(None);
-            }
-            let key = keys::derive(&seed, local.account(), local.profile(), index)?;
-            if key.public_key() != req.public_key() {
-                return Err(invalid());
-            }
-            let sig = key.sign(req.digest(), req.signing_context()).map_err(rejected)?;
-            signatures[n * bonsai::SIGNATURE_BYTES..(n + 1) * bonsai::SIGNATURE_BYTES].copy_from_slice(&sig);
-            Ok(Some(sig))
-        })
-        .map_err(|_| invalid())?;
-        if pczt.pq_transparent().inputs().iter().any(|i| i.partial_signatures().len() != 1) {
+        self.pczt
+            .sign_bonsai(|req| {
+                let n = req.pq_input();
+                let index = self.indices[n];
+                if req.public_key() != local.key(index).ok_or_else(invalid)? {
+                    return Ok::<_, Error>(None);
+                }
+                let key = keys::derive(&seed, local.account(), local.profile(), index)?;
+                if key.public_key() != req.public_key() {
+                    return Err(invalid());
+                }
+                let sig = key.sign(req.digest(), req.signing_context()).map_err(rejected)?;
+                Ok(Some(sig))
+            })
+            .map_err(|_| invalid())?;
+        if self.pczt.pq_transparent().inputs().iter().any(|i| i.partial_signatures().len() != 1) {
             return Err(invalid());
         }
-        Ok(signatures)
+        Ok(())
     }
+}
 
+#[wasm_bindgen]
+impl BonsaiVaultProposal {
     /// Concatenate each device's reply in slot order. Verify all inputs before extracting.
     pub fn finalize(self, slots: &[u8], replies: &[u8]) -> Result<Vec<u8>, Error> {
         let stride = self.indices.len() * bonsai::SIGNATURE_BYTES;
