@@ -337,9 +337,11 @@ fn a_signer_cannot_be_selected_twice() {
         signers: vec![0, 0], // same device twice must not reach the threshold
         identifiers,
     };
-    // validate() only checks membership, so construction is allowed; the roster below threshold
-    // shows up when the same slot answers twice.
-    let mut coord = CoordinatorSession::new(cfg, dkg.pubkeys.clone(), 1).unwrap();
+    assert!(matches!(
+        CoordinatorSession::new(cfg.clone(), dkg.pubkeys.clone(), 1),
+        Err(SessionError::Duplicate(0))
+    ));
+    let mut coord = CoordinatorSession::new(SessionConfig { signers: vec![0, 1], ..cfg }, dkg.pubkeys.clone(), 1).unwrap();
     let inits = coord.init().unwrap();
     let env = &inits[0];
     let slot = env.recipient;

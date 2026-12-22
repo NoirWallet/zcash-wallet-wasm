@@ -223,7 +223,9 @@ fn decode_payload(payload: &[u8]) -> Result<DecodedPayload, SessionError> {
                 return Err(SessionError::UnknownSender(slot));
             }
             let commitments = SigningCommitments::deserialize(r.bytes()?).map_err(frost)?;
-            grid.insert(slot, commitments);
+            if grid.insert(slot, commitments).is_some() {
+                return Err(SessionError::Duplicate(slot));
+            }
         }
         per_action.push(grid);
     }
@@ -250,6 +252,24 @@ pub struct SessionConfig {
 }
 
 impl SessionConfig {
+    pub fn for_roster(session_id: [u8; SESSION_ID_LEN], participants: u16, threshold: u16, signers: Vec<u8>) -> Result<Self, SessionError> {
+        if !threshold::SUPPORTED_MODES.contains(&(participants, threshold)) {
+            return Err(SessionError::Malformed);
+        }
+        let identifiers = (0..participants as u8)
+            .map(|s| Ok((s, threshold::slot_identifier(s)?)))
+            .collect::<Result<_, SessionError>>()?;
+        let cfg = Self {
+            session_id,
+            participants,
+            threshold,
+            signers,
+            identifiers,
+        };
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
     pub fn validate(&self) -> Result<(), SessionError> {
         if self.signers.len() != self.threshold as usize {
             return Err(SessionError::Incomplete {
@@ -257,7 +277,13 @@ impl SessionConfig {
                 need: self.threshold as usize,
             });
         }
-        for slot in &self.signers {
+        if !threshold::SUPPORTED_MODES.contains(&(self.participants, self.threshold)) || self.identifiers.len() != self.participants as usize {
+            return Err(SessionError::Malformed);
+        }
+        for (i, slot) in self.signers.iter().enumerate() {
+            if self.signers[..i].contains(slot) {
+                return Err(SessionError::Duplicate(*slot));
+            }
             if *slot as u16 >= self.participants || !self.identifiers.contains_key(slot) {
                 return Err(SessionError::UnknownSender(*slot));
             }
@@ -266,9 +292,64 @@ impl SessionConfig {
     }
 }
 
+/// Derived independently by each participant from the approved PCZT.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ActionAuthorization {
+    pub pool: u8,
+    pub index: u32,
+    pub digest: [u8; 32],
+    pub alpha: [u8; 32],
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct Authorization {
+    pub group: [u8; 32],
+    pub account: [u8; 96],
+    pub coin_type: u32,
+    pub branch: u32,
+    pub version: u32,
+    pub actions: Vec<ActionAuthorization>,
+}
+
+struct BoundActions {
+    tag: [u8; 32],
+    actions: Vec<ActionAuthorization>,
+}
+
+impl Authorization {
+    fn bind(self, cfg: &SessionConfig, key: &[u8]) -> Result<BoundActions, SessionError> {
+        use sha2::{Digest, Sha256};
+        cfg.validate()?;
+        if key != self.group || key != &self.account[..32] || !valid_actions(self.actions.len()) {
+            return Err(SessionError::Malformed);
+        }
+        let mut hash = Sha256::new();
+        hash.update(b"noir-frost-vault/pczt-session/v3");
+        hash.update(cfg.session_id);
+        hash.update(cfg.participants.to_le_bytes());
+        hash.update(cfg.threshold.to_le_bytes());
+        hash.update(&cfg.signers);
+        hash.update(self.account);
+        hash.update(self.coin_type.to_le_bytes());
+        hash.update(self.branch.to_le_bytes());
+        hash.update(self.version.to_le_bytes());
+        for action in &self.actions {
+            hash.update([action.pool]);
+            hash.update(action.index.to_le_bytes());
+            hash.update(action.digest);
+            hash.update(action.alpha);
+        }
+        Ok(BoundActions {
+            tag: hash.finalize().into(),
+            actions: self.actions,
+        })
+    }
+}
+
 /// Coordinator-side session. Holds no key share, and needs none: the same type serves a device
 /// that also owns a share (2-of-2) and a pure relay (§8.3's `B+C` recovery path).
 pub struct CoordinatorSession {
+    bound: Option<BoundActions>,
     cfg: SessionConfig,
     pubkeys: PublicKeyPackage,
     phase: SignPhase,
@@ -282,6 +363,16 @@ pub struct CoordinatorSession {
 }
 
 impl CoordinatorSession {
+    pub fn new_bound(cfg: SessionConfig, pubkeys: PublicKeyPackage, authorization: Authorization) -> Result<Self, SessionError> {
+        if pubkeys.min_signers() != Some(cfg.threshold) || pubkeys.max_signers() != cfg.participants {
+            return Err(SessionError::Malformed);
+        }
+        let bound = authorization.bind(&cfg, &pubkeys.verifying_key().serialize().map_err(frost)?)?;
+        let mut session = Self::new(cfg, pubkeys, bound.actions.len())?;
+        session.bound = Some(bound);
+        Ok(session)
+    }
+
     pub fn new(cfg: SessionConfig, pubkeys: PublicKeyPackage, actions: usize) -> Result<Self, SessionError> {
         cfg.validate()?;
         if !valid_actions(actions) {
@@ -291,6 +382,7 @@ impl CoordinatorSession {
             });
         }
         Ok(Self {
+            bound: None,
             cfg,
             pubkeys,
             phase: SignPhase::Created,
@@ -328,6 +420,9 @@ impl CoordinatorSession {
         put_u16(&mut payload, self.cfg.threshold);
         payload.push(u8::try_from(self.cfg.signers.len()).map_err(|_| SessionError::Malformed)?);
         payload.extend_from_slice(&self.cfg.signers);
+        if let Some(bound) = &self.bound {
+            payload.extend_from_slice(&bound.tag);
+        }
 
         self.phase.advance()?; // Created -> InitSent
         let mut out = Vec::with_capacity(self.cfg.signers.len());
@@ -415,6 +510,18 @@ impl CoordinatorSession {
     /// Neither value can be invented here: the sighash comes from the transaction, and each `alpha`
     /// is the per-action randomizer already baked into it.
     pub fn prepare_payload(&mut self, sighash: [u8; 32], alphas: Vec<[u8; 32]>) -> Result<(), SessionError> {
+        if self.bound.is_some() {
+            return Err(SessionError::Malformed);
+        }
+        self.set_payload(sighash, alphas)
+    }
+
+    pub fn prepare_bound_payload(&mut self) -> Result<(), SessionError> {
+        let bound = self.bound.as_ref().ok_or(SessionError::Malformed)?;
+        self.set_payload(bound.tag, bound.actions.iter().map(|a| a.alpha).collect())
+    }
+
+    fn set_payload(&mut self, sighash: [u8; 32], alphas: Vec<[u8; 32]>) -> Result<(), SessionError> {
         if self.phase != SignPhase::CommitmentsCollected {
             return Err(SessionError::WrongStage(self.phase));
         }
@@ -523,7 +630,8 @@ impl CoordinatorSession {
                 let id = *self.cfg.identifiers.get(slot).ok_or(SessionError::UnknownSender(*slot))?;
                 shares.insert(id, per_action[action]);
             }
-            out.push(threshold::aggregate_with_alpha(&self.pubkeys, &commitments, &sighash, alpha, &shares)?);
+            let digest = self.bound.as_ref().map_or(&sighash, |b| &b.actions[action].digest);
+            out.push(threshold::aggregate_with_alpha(&self.pubkeys, &commitments, digest, alpha, &shares)?);
         }
         // SharesCollected -> Aggregated. Broadcast is the wallet tier's step, not this module's.
         self.phase.advance()?;
@@ -545,6 +653,8 @@ pub struct VerifiedMaterial {
 
 /// One device's side of a session. Owns its nonces; never sees another signer's.
 pub struct SignerSession {
+    bound: Option<BoundActions>,
+    selected: Vec<u8>,
     session_id: [u8; SESSION_ID_LEN],
     my_slot: u8,
     identifiers: BTreeMap<u8, Identifier>,
@@ -559,10 +669,23 @@ pub struct SignerSession {
 }
 
 impl SignerSession {
+    pub fn new_bound(cfg: SessionConfig, my_slot: u8, key: &KeyPackage, authorization: Authorization) -> Result<Self, SessionError> {
+        if !cfg.signers.contains(&my_slot) || cfg.identifiers.get(&my_slot) != Some(key.identifier()) || *key.min_signers() != cfg.threshold {
+            return Err(SessionError::Malformed);
+        }
+        let bound = authorization.bind(&cfg, &key.verifying_key().serialize().map_err(frost)?)?;
+        let mut session = Self::new(cfg.session_id, my_slot, cfg.identifiers);
+        session.bound = Some(bound);
+        session.selected = cfg.signers;
+        Ok(session)
+    }
+
     /// `identifiers` is the locked roster's slot → FROST identifier map, which §3.2 requires every
     /// device to hold. Without it a signer cannot build the signing package the coordinator defined.
     pub fn new(session_id: [u8; SESSION_ID_LEN], my_slot: u8, identifiers: BTreeMap<u8, Identifier>) -> Self {
         Self {
+            bound: None,
+            selected: Vec::new(),
             session_id,
             my_slot,
             identifiers,
@@ -638,6 +761,11 @@ impl SignerSession {
         let threshold = r.u16()?;
         let n = r.u8()? as usize;
         let signers = r.take(n)?.to_vec();
+        if let Some(bound) = &self.bound {
+            if r.array32()? != bound.tag || signers != self.selected || actions != bound.actions.len() {
+                return Err(SessionError::WrongSession);
+            }
+        }
         r.finish()?;
 
         if !valid_actions(actions) || signers.len() > crate::threshold::MAX_PARTICIPANTS as usize {
@@ -658,9 +786,19 @@ impl SignerSession {
         if self.my_slot as u16 >= participants || !signers.contains(&self.my_slot) {
             return Err(SessionError::UnknownSender(self.my_slot));
         }
-        if !self.identifiers.contains_key(&self.my_slot) {
+        if self.identifiers.get(&self.my_slot) != Some(key_package.identifier()) {
             return Err(SessionError::UnknownSender(self.my_slot));
         }
+        if participants as usize != self.identifiers.len()
+            || threshold != *key_package.min_signers()
+            || signers
+                .iter()
+                .enumerate()
+                .any(|(i, s)| !self.identifiers.contains_key(s) || signers[..i].contains(s))
+        {
+            return Err(SessionError::Malformed);
+        }
+        self.selected = signers;
         self.actions = actions;
         self.phase.advance()?; // Created -> InitSent
 
@@ -691,6 +829,21 @@ impl SignerSession {
 
     /// `SIGN_PAYLOAD` in. Returns the material the caller must verify before approving.
     pub fn on_payload(&mut self, env: &Envelope) -> Result<VerifiedMaterial, SessionError> {
+        if self.bound.is_some() {
+            return Err(SessionError::WrongSession);
+        }
+        self.accept_payload(env)
+    }
+
+    /// A bound device already knows every action digest. Never return the binding tag as a sighash.
+    pub fn on_bound_payload(&mut self, env: &Envelope) -> Result<(), SessionError> {
+        if self.bound.is_none() {
+            return Err(SessionError::WrongSession);
+        }
+        self.accept_payload(env).map(|_| ())
+    }
+
+    fn accept_payload(&mut self, env: &Envelope) -> Result<VerifiedMaterial, SessionError> {
         self.accept(env, MsgType::SignPayload)?;
         if self.phase != SignPhase::CommitmentsCollected {
             return Err(SessionError::WrongStage(self.phase));
@@ -704,9 +857,20 @@ impl SignerSession {
         }
         // Every action's map must contain this signer's commitment, or the coordinator is building a
         // package this device never contributed to.
-        for grid in &decoded.per_action {
+        if let Some(bound) = &self.bound {
+            if decoded.sighash != bound.tag || !decoded.alphas.iter().copied().eq(bound.actions.iter().map(|a| a.alpha)) {
+                return Err(SessionError::WrongSession);
+            }
+        }
+        for (index, grid) in decoded.per_action.iter().enumerate() {
             if !grid.contains_key(&self.my_slot) {
                 return Err(SessionError::UnknownSender(self.my_slot));
+            }
+            if grid.len() != self.selected.len()
+                || self.selected.iter().any(|s| !grid.contains_key(s))
+                || grid.get(&self.my_slot) != Some(&self.commitments[index])
+            {
+                return Err(SessionError::Malformed);
             }
         }
         let material = VerifiedMaterial {
@@ -753,7 +917,8 @@ impl SignerSession {
             // call would otherwise return early with the nonce still Committed.
             self.nonce_states[action] = self.nonce_states[action].consume()?;
 
-            let share = threshold::sign_with_alpha(&self.nonces[action], key_package, &grid, &decoded.sighash, &decoded.alphas[action])?;
+            let digest = self.bound.as_ref().map_or(&decoded.sighash, |b| &b.actions[action].digest);
+            let share = threshold::sign_with_alpha(&self.nonces[action], key_package, &grid, digest, &decoded.alphas[action])?;
             put_bytes(&mut payload, &share.serialize())?;
         }
 

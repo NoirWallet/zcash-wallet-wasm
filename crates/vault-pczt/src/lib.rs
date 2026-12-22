@@ -27,6 +27,8 @@ use pczt::Pczt;
 
 #[derive(Debug)]
 pub enum CreateError {
+    Review(&'static str, pczt_signer_core::ReviewError),
+    AuthorizationMismatch,
     /// The FVK bytes did not parse.
     InvalidViewingKey,
     /// Proving failed (the transaction was not internally consistent).
@@ -38,6 +40,8 @@ pub enum CreateError {
 impl core::fmt::Display for CreateError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
+            Self::Review(stage, e) => write!(f, "{stage} review failed: {e}"),
+            Self::AuthorizationMismatch => f.write_str("authorization changed during preparation"),
             Self::InvalidViewingKey => f.write_str("full viewing key bytes did not parse"),
             Self::Proving => f.write_str("proving failed"),
             Self::Unreadable => f.write_str("the PCZT could not be read by the verifier role"),
@@ -80,6 +84,38 @@ pub fn prove_ironwood<R: rand::Rng + rand::CryptoRng>(pczt: Pczt, rng: R) -> Res
         .map_err(|_| CreateError::Proving)
 }
 
+pub struct PreparedTransfer {
+    pub transport: Vec<u8>,
+    pub kept: Pczt,
+    pub reviewed: pczt_signer_core::ReviewedTransfer,
+}
+
+/// Validate the local intent before proving and validate the exact bytes the devices will receive.
+pub fn prepare_transfer<R: rand::Rng + rand::CryptoRng>(
+    pczt: Pczt,
+    source_fvk: &[u8; 96],
+    intent: &pczt_signer_core::TransferIntent,
+    mut rng: R,
+) -> Result<PreparedTransfer, CreateError> {
+    use pczt_signer_core::review_transfer;
+    let initial = review_transfer(&pczt, source_fvk, intent).map_err(|e| CreateError::Review("initial", e))?;
+    let mut prover = Prover::new(pczt);
+    if prover.requires_orchard_proof() {
+        prover = prover
+            .create_orchard_proof(&mut rng, ironwood_proving_key())
+            .map_err(|_| CreateError::Proving)?;
+    }
+    let kept = prove_ironwood(prover.finish(), rng)?;
+    let reviewed = review_transfer(&kept, source_fvk, intent).map_err(|e| CreateError::Review("proven", e))?;
+    let transport = strip_proofs(kept.clone()).serialize().map_err(|_| CreateError::Unreadable)?;
+    let wire = Pczt::parse(&transport).map_err(|_| CreateError::Unreadable)?;
+    let remote = review_transfer(&wire, source_fvk, intent).map_err(|e| CreateError::Review("transport", e))?;
+    if initial.authorization() != reviewed.authorization() || remote.authorization() != reviewed.authorization() {
+        return Err(CreateError::AuthorizationMismatch);
+    }
+    Ok(PreparedTransfer { transport, kept, reviewed })
+}
+
 /// Drop every zk proof from the transport copy.
 pub fn strip_proofs(pczt: Pczt) -> Pczt {
     Redactor::new(pczt)
@@ -117,6 +153,7 @@ pub fn shielded_sighash(pczt: Pczt) -> Result<[u8; 32], CreateError> {
 /// Fails if stripping changes the sighash — that would mean the signer authorizes one transaction
 /// and the network sees another.
 pub fn prepare(proven: Pczt) -> Result<Prepared, CreateError> {
+    pczt_signer_core::check(&pczt_signer_core::PcztShape::of(&proven)).map_err(|_| CreateError::Unreadable)?;
     let sighash = shielded_sighash(proven.clone())?;
     let alphas = extract_alphas(&proven)?;
     let proven_len = proven.clone().serialize().map_err(|_| CreateError::Proving)?.len();
@@ -178,18 +215,49 @@ pub mod fixture {
     /// arithmetic in tests obvious.
     pub fn ironwood_pczt<R: rand::Rng + rand::CryptoRng>(fvk_bytes: &[u8; 96], pool: ValuePool, spend_value: u64, pay_value: u64, rng: R) -> Option<Pczt> {
         let network = Network::TestNetwork;
+        let target_height = network.activation_height(NetworkUpgrade::Nu6_3)? + 1;
+        let recipient = FullViewingKey::from_bytes(fvk_bytes)?.address_at(0u32, Scope::External);
+        transfer_pczt(network, target_height, fvk_bytes, pool, recipient, spend_value, pay_value, None, rng).map(|p| p.0)
+    }
+
+    pub fn transfer_pczt<P: Parameters, R: rand::Rng + rand::CryptoRng>(
+        network: P,
+        target_height: zcash_protocol::consensus::BlockHeight,
+        fvk_bytes: &[u8; 96],
+        pool: ValuePool,
+        destination: orchard::Address,
+        spend_value: u64,
+        pay_value: u64,
+        second_spend_as_change: Option<u64>,
+        rng: R,
+    ) -> Option<(Pczt, Vec<[u8; 32]>)> {
         let fvk = FullViewingKey::from_bytes(fvk_bytes)?;
         let recipient = fvk.address_at(0u32, Scope::External);
-        let target_height = network.activation_height(NetworkUpgrade::Nu6_3)? + 1;
 
         let rho = Rho::from_bytes(&[1u8; 32]).into_option()?;
         let rseed = (0u8..=255).find_map(|byte| RandomSeed::from_bytes([byte; 32], &rho).into_option())?;
-        let note = Note::from_parts(recipient, orchard::value::NoteValue::from_raw(spend_value), rho, rseed, NoteVersion::V3).into_option()?;
+        let version = if pool == ValuePool::Orchard { NoteVersion::V2 } else { NoteVersion::V3 };
+        let note = Note::from_parts(recipient, orchard::value::NoteValue::from_raw(spend_value), rho, rseed, version).into_option()?;
+        let mut nullifiers = vec![note.nullifier(&fvk).to_bytes()];
 
         let zero = MerkleHashOrchard::from_bytes(&[0; 32]).into_option()?;
-        let merkle_path = MerklePath::from_parts(0, [zero; 32]);
+        let mut siblings = [zero; 32];
+        let second = if let Some(value) = second_spend_as_change {
+            let rho = Rho::from_bytes(&[2; 32]).into_option()?;
+            let seed = RandomSeed::from_bytes([3; 32], &rho).into_option()?;
+            let other = Note::from_parts(recipient, orchard::value::NoteValue::from_raw(value), rho, seed, version).into_option()?;
+            nullifiers.push(other.nullifier(&fvk).to_bytes());
+            let mut path = [zero; 32];
+            path[0] = MerkleHashOrchard::from_cmx(&note.commitment().into());
+            siblings[0] = MerkleHashOrchard::from_cmx(&other.commitment().into());
+            Some((other, MerklePath::from_parts(1, path), value))
+        } else {
+            None
+        };
+        let merkle_path = MerklePath::from_parts(0, siblings);
         let anchor = merkle_path.root(note.commitment().into());
 
+        let v7 = network.is_nu_active(NetworkUpgrade::Nu8, target_height);
         let mut builder = Builder::new(
             network,
             target_height,
@@ -197,25 +265,44 @@ pub mod fixture {
                 sapling_anchor: None,
                 orchard_anchor: (pool == ValuePool::Orchard).then_some(anchor),
                 ironwood_anchor: Some(anchor),
-                orchard_padding: BundlePadding::DEFAULT,
+                orchard_padding: BundlePadding {
+                    bundle_required: false,
+                    pad_to_minimum: Some(1),
+                },
                 ironwood_padding: BundlePadding {
                     bundle_required: true,
                     pad_to_minimum: Some(1),
                 },
             },
         );
+        if v7 {
+            builder
+                .propose_version::<std::convert::Infallible>(zcash_primitives::transaction::TxVersion::V7)
+                .ok()?;
+        }
         match pool {
             ValuePool::Orchard => {
                 builder.add_orchard_spend::<zip317::FeeRule>(fvk.clone(), note, merkle_path).ok()?;
             }
             ValuePool::Ironwood => {
                 builder.add_ironwood_spend::<zip317::FeeRule>(fvk.clone(), note, merkle_path).ok()?;
+                if let Some((other, path, change)) = second {
+                    builder.add_ironwood_spend::<zip317::FeeRule>(fvk.clone(), other, path).ok()?;
+                    builder
+                        .add_ironwood_output::<zip317::FeeRule>(
+                            Some(fvk.to_ovk(Scope::Internal)),
+                            fvk.address_at(0u32, Scope::Internal),
+                            Zatoshis::const_from_u64(change),
+                            MemoBytes::empty(),
+                        )
+                        .ok()?;
+                }
             }
         }
         builder
             .add_ironwood_output::<zip317::FeeRule>(
                 Some(fvk.to_ovk(Scope::External)),
-                recipient,
+                destination,
                 Zatoshis::const_from_u64(pay_value),
                 MemoBytes::empty(),
             )
@@ -223,6 +310,6 @@ pub mod fixture {
 
         let parts = builder.build_for_pczt(rng, &zip317::FeeRule::standard()).ok()?;
         let creator = Creator::build_from_parts(parts.pczt_parts)?;
-        IoFinalizer::new(creator).finalize_io(rand::rng()).ok()
+        Some((IoFinalizer::new(creator).finalize_io(rand::rng()).ok()?, nullifiers))
     }
 }

@@ -104,8 +104,25 @@ pub fn check(shape: &PcztShape) -> Result<(), Refusal> {
     if shape.tx_version != TX_VERSION_V6 {
         return Err(Refusal::TxVersion(shape.tx_version));
     }
-    if shape.consensus_branch_id != BRANCH_NU6_3 && shape.consensus_branch_id != BRANCH_NU7 {
+    if !matches!(shape.consensus_branch_id, BRANCH_NU6_3 | BRANCH_NU7) {
         return Err(Refusal::Branch(shape.consensus_branch_id));
+    }
+    check_transfer(shape)?;
+    if shape.orchard_actions > 0 {
+        return Err(Refusal::OrchardActions(shape.orchard_actions));
+    }
+    if shape.ironwood_actions == 0 {
+        return Err(Refusal::NoSpends);
+    }
+    Ok(())
+}
+
+pub(crate) fn check_transfer(shape: &PcztShape) -> Result<(), Refusal> {
+    match (shape.tx_version, shape.consensus_branch_id) {
+        (TX_VERSION_V6, BRANCH_NU6_3 | BRANCH_NU7) => (),
+        (6 | 7, branch) if branch == u32::from(zcash_protocol::consensus::BranchId::Nu8) => (),
+        (6 | 7, branch) => return Err(Refusal::Branch(branch)),
+        (version, _) => return Err(Refusal::TxVersion(version)),
     }
     if shape.transparent_inputs > 0 {
         return Err(Refusal::TransparentInputs(shape.transparent_inputs));
@@ -118,12 +135,6 @@ pub fn check(shape: &PcztShape) -> Result<(), Refusal> {
             spends: shape.sapling_spends,
             outputs: shape.sapling_outputs,
         });
-    }
-    if shape.orchard_actions > 0 {
-        return Err(Refusal::OrchardActions(shape.orchard_actions));
-    }
-    if shape.ironwood_actions == 0 {
-        return Err(Refusal::NoSpends);
     }
     Ok(())
 }

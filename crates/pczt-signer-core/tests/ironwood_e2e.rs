@@ -73,14 +73,14 @@ fn varint(mut value: u64) -> Vec<u8> {
 }
 
 fn fixture_pczt(ak: &[u8; 32]) -> Pczt {
+    build_fixture(ak, None).0
+}
+
+fn build_fixture(ak: &[u8; 32], migration: Option<orchard::Address>) -> (Pczt, [u8; 32]) {
     let network = Network::TestNetwork;
     let target_height = network.activation_height(NetworkUpgrade::Nu6_3).expect("NU6.3 activation") + 1;
 
-    // nk / rivk come from an unrelated spending key; only `ak` controls spending.
-    let sk = SpendingKey::from_bytes([7u8; 32]).into_option().expect("valid sk");
-    let mut fvk_bytes = FullViewingKey::from(&sk).to_bytes();
-    fvk_bytes[..32].copy_from_slice(ak);
-    let fvk = FullViewingKey::from_bytes(&fvk_bytes).expect("spliced FVK is structurally valid");
+    let fvk = FullViewingKey::from_bytes(&fixture_fvk(ak)).expect("valid FVK");
     let recipient = fvk.address_at(0u32, Scope::External);
 
     let rho = Rho::from_bytes(&[1u8; 32]).unwrap();
@@ -92,22 +92,26 @@ fn fixture_pczt(ak: &[u8; 32]) -> Pczt {
         orchard::value::NoteValue::from_raw(SPEND_VALUE),
         rho,
         rseed,
-        NoteVersion::V3, // Ironwood notes carry version 3 plaintexts
+        if migration.is_some() { NoteVersion::V2 } else { NoteVersion::V3 },
     )
     .unwrap();
 
     let zero = MerkleHashOrchard::from_bytes(&[0; 32]).unwrap();
     let merkle_path = MerklePath::from_parts(0, [zero; 32]);
     let anchor = merkle_path.root(note.commitment().into());
+    let nullifier = note.nullifier(&fvk).to_bytes();
 
     let mut builder = Builder::new(
         network,
         target_height,
         BuildConfig::Standard {
             sapling_anchor: None,
-            orchard_anchor: None,
+            orchard_anchor: migration.map(|_| anchor),
             ironwood_anchor: Some(anchor),
-            orchard_padding: BundlePadding::DEFAULT,
+            orchard_padding: BundlePadding {
+                bundle_required: false,
+                pad_to_minimum: Some(1),
+            },
             // One real spend plus one output fits in a single action, so the bundle contains no
             // dummy action and exactly one `rk` belongs to the group key.
             ironwood_padding: BundlePadding {
@@ -116,13 +120,19 @@ fn fixture_pczt(ak: &[u8; 32]) -> Pczt {
             },
         },
     );
-    builder
-        .add_ironwood_spend::<zip317::FeeRule>(fvk.clone(), note, merkle_path)
-        .expect("add ironwood spend");
+    if migration.is_some() {
+        builder
+            .add_orchard_spend::<zip317::FeeRule>(fvk.clone(), note, merkle_path)
+            .expect("add orchard spend");
+    } else {
+        builder
+            .add_ironwood_spend::<zip317::FeeRule>(fvk.clone(), note, merkle_path)
+            .expect("add ironwood spend");
+    }
     builder
         .add_ironwood_output::<zip317::FeeRule>(
             Some(fvk.to_ovk(Scope::External)),
-            recipient,
+            migration.unwrap_or(recipient),
             Zatoshis::const_from_u64(PAYMENT_VALUE),
             MemoBytes::empty(),
         )
@@ -130,9 +140,83 @@ fn fixture_pczt(ak: &[u8; 32]) -> Pczt {
 
     let result = builder.build_for_pczt(UnwrapErr(SysRng), &zip317::FeeRule::standard()).expect("build for pczt");
 
-    IoFinalizer::new(pczt::roles::creator::Creator::build_from_parts(result.pczt_parts).unwrap())
+    let pczt = IoFinalizer::new(pczt::roles::creator::Creator::build_from_parts(result.pczt_parts).unwrap())
         .finalize_io(UnwrapErr(SysRng))
-        .expect("finalize io")
+        .expect("finalize io");
+    (pczt, nullifier)
+}
+
+#[test]
+fn migration_binds_selected_orchard_notes_and_the_confirmed_ironwood_payment() {
+    use pczt_signer_core::{review_transfer, ApplyError, TransferIntent};
+    let mut rng = FrostRng;
+    let dkg = run_dkg(2, 2, &mut rng).unwrap();
+    let ak = dkg.group_verifying_key().unwrap();
+    let source = fixture_fvk(&ak);
+    let network = Network::TestNetwork;
+    let (target, _) = vault_keyset::VaultKeyset::derive_zip2005(&ak, &[42; 32], network, 0).unwrap();
+    let receiver = orchard::Address::from_raw_address_bytes(&target.raw_address).unwrap();
+    let (pczt, nullifier) = build_fixture(&ak, Some(receiver));
+    assert!(check(&PcztShape::of(&pczt)).is_err());
+    assert!(pczt_signer_core::review(&pczt, &source).is_err());
+    let mut intent = TransferIntent {
+        tx_version: 6,
+        kind: pczt_signer_core::TransferKind::Migration {
+            target_fvk: target.fvk,
+            trusted_fingerprint: target.fingerprint,
+            diversifier_index: 0,
+        },
+        network,
+        branch_id: pczt_signer_core::gate::BRANCH_NU6_3,
+        expiry_height: *pczt.global().expiry_height(),
+        nullifiers: vec![nullifier],
+        receiver: target.raw_address,
+        amount: PAYMENT_VALUE,
+        fee: SPEND_VALUE - PAYMENT_VALUE,
+    };
+    let reviewed = review_transfer(&pczt, &source, &intent).expect("review both pools");
+    assert_eq!(reviewed.authorization().actions.len(), 1);
+    assert_eq!(reviewed.destination.recipient, target.raw_address);
+    assert_eq!(reviewed.fee, 10_000);
+    let filler = pczt.ironwood().actions()[0].spend().spend_auth_sig().unwrap();
+    let mut tampered = pczt.clone().serialize().unwrap();
+    let offset = tampered.windows(filler.len()).position(|w| w == filler).unwrap();
+    tampered[offset] ^= 1;
+    let tampered = Pczt::parse(&tampered).unwrap();
+    assert_eq!(shielded_sighash(tampered.clone()).unwrap(), reviewed.authorization().actions[0].digest);
+    assert!(review_transfer(&tampered, &source, &intent).is_err());
+    intent.fee += 1;
+    assert!(review_transfer(&pczt, &source, &intent).is_err());
+    intent.fee -= 1;
+    intent.nullifiers[0][0] ^= 1;
+    assert!(review_transfer(&pczt, &source, &intent).is_err());
+    intent.nullifiers[0] = nullifier;
+    intent.receiver = FullViewingKey::from_bytes(&source)
+        .unwrap()
+        .address_at(0u32, Scope::External)
+        .to_raw_address_bytes();
+    assert!(review_transfer(&pczt, &source, &intent).is_err());
+
+    let m = &reviewed.authorization().actions[0];
+    let sighash = reviewed.authorization().actions[0].digest;
+    let rounds: Vec<_> = dkg.default_signers().iter().map(|id| commit(&dkg.key_packages[id], &mut rng)).collect();
+    let commitments = rounds.iter().map(|c| (c.identifier, c.commitments)).collect();
+    let shares = rounds
+        .iter()
+        .map(|c| {
+            let share = sign_with_alpha(&c.nonces, &dkg.key_packages[&c.identifier], &commitments, &sighash, &m.alpha).unwrap();
+            (c.identifier, share)
+        })
+        .collect();
+    let sig = aggregate_with_alpha(&dkg.pubkeys, &commitments, &sighash, &m.alpha, &shares).unwrap();
+    assert!(matches!(reviewed.apply_signatures(tampered, &[sig]), Err(ApplyError::TransactionMismatch)));
+    assert!(matches!(
+        reviewed.apply_signatures(fixture_pczt(&ak), &[sig]),
+        Err(ApplyError::TransactionMismatch)
+    ));
+    let signed = reviewed.apply_signatures(pczt, &[sig]).unwrap();
+    assert_eq!(signed.orchard().actions()[m.index as usize].spend().spend_auth_sig(), &Some(sig));
+    assert_eq!(signed.ironwood().actions()[0].spend().spend_auth_sig(), &Some(filler));
 }
 
 /// Read each action's `alpha` the way a coordinator does: through the oracle the pczt crate exposes

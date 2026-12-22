@@ -16,7 +16,7 @@
 use orchard::keys::{FullViewingKey, Scope};
 use orchard::note::{ExtractedNoteCommitment, NoteVersion, RandomSeed, Rho};
 use orchard::value::NoteValue;
-use orchard::{Address, Note};
+use orchard::{Address, Note, ValuePool};
 use pczt::roles::verifier::Verifier;
 use pczt::Pczt;
 
@@ -58,7 +58,7 @@ pub struct ReviewedOutput {
 /// One spend, as verified from the PCZT itself.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReviewedSpend {
-    /// Position of this spend inside the Ironwood bundle. Signing must use this index, not the position in
+    /// Position of this spend inside its bundle. Signing must use this index, not the position in
     /// `Review::spends`, because filler actions shift it.
     pub action_index: u32,
     /// The identifier the transaction will be judged by, recomputed from the note rather than trusted.
@@ -79,7 +79,7 @@ pub struct ReviewHeader {
     pub version_group_id: u32,
     pub consensus_branch_id: u32,
     pub expiry_height: u32,
-    /// SLIP-44 coin type: `0` mainnet, `1` testnet. A claim by the builder, to be compared against the
+    /// SLIP-44 coin type. A claim by the builder, to be compared against the
     /// wallet's configured network.
     pub coin_type: u32,
 }
@@ -91,7 +91,7 @@ pub struct Review {
     pub spends: Vec<ReviewedSpend>,
     pub sent_total: u64,
     pub change_total: u64,
-    /// Fee implied by the bundle's value balance. Negative value balances are the fee.
+    /// Fee implied by the net value leaving the shielded pools.
     pub fee: u64,
 }
 
@@ -173,6 +173,226 @@ struct SpendFacts {
 /// Read the transaction the way the signer must: from the PCZT, checking every plaintext field against
 /// the commitment that actually gets signed.
 pub fn review(pczt: &Pczt, fvk_bytes: &[u8; 96]) -> Result<Review, ReviewError> {
+    crate::gate::check(&crate::PcztShape::of(pczt)).map_err(|_| ReviewError::Impossible {
+        reason: "expected an Ironwood-only V6 transaction",
+    })?;
+    let ReviewedBundle { outputs, spends, balance, .. } = review_bundle(pczt, fvk_bytes, ValuePool::Ironwood, None)?;
+    let fee = u64::try_from(balance).map_err(|_| ReviewError::Impossible {
+        reason: "a spend cannot add value to the shielded pool",
+    })?;
+    let total = |change| {
+        outputs
+            .iter()
+            .filter(|o| o.is_change == change)
+            .try_fold(0u64, |n, o| n.checked_add(o.value))
+            .ok_or(ReviewError::Impossible {
+                reason: "output total overflow",
+            })
+    };
+    let change_total = total(true)?;
+    let sent_total = total(false)?;
+    Ok(Review {
+        header: header(pczt),
+        outputs,
+        spends,
+        sent_total,
+        change_total,
+        fee,
+    })
+}
+
+/// All values come from the local wallet's confirmed intent, independently of the PCZT.
+#[derive(Clone)]
+pub struct TransferIntent {
+    pub tx_version: u32,
+    pub network: zcash_protocol::consensus::Network,
+    pub branch_id: u32,
+    pub expiry_height: u32,
+    pub nullifiers: Vec<[u8; 32]>,
+    pub receiver: [u8; 43],
+    pub amount: u64,
+    pub fee: u64,
+    pub kind: TransferKind,
+}
+
+#[derive(Clone)]
+pub enum TransferKind {
+    /// Sweep selected Orchard notes to the confirmed ZIP 2005 receiver.
+    Migration {
+        target_fvk: [u8; 96],
+        trusted_fingerprint: [u8; 32],
+        diversifier_index: u32,
+    },
+    /// One Ironwood payment with an optional, explicitly selected change output.
+    Payment { memo: Box<[u8; 512]>, change: Option<([u8; 43], u64)> },
+}
+
+pub struct ReviewedTransfer {
+    pub spends: Vec<ReviewedSpend>,
+    pub destination: ReviewedOutput,
+    pub fee: u64,
+    authorization: frost_vault_core::session::Authorization,
+    pub(crate) fillers: Vec<pczt::roles::signer::SpendAuthSignature>,
+}
+
+impl ReviewedTransfer {
+    pub fn authorization(&self) -> &frost_vault_core::session::Authorization {
+        &self.authorization
+    }
+}
+
+pub(crate) fn action_digest(signer: &pczt::roles::signer::Signer, pool: ValuePool, index: usize) -> Result<[u8; 32], ReviewError> {
+    match pool {
+        ValuePool::Orchard => signer.orchard_sighash(index),
+        ValuePool::Ironwood => signer.ironwood_sighash(index),
+    }
+    .map_err(|_| ReviewError::Impossible {
+        reason: "invalid action digest",
+    })
+}
+
+pub fn review_transfer(pczt: &Pczt, source_fvk: &[u8; 96], intent: &TransferIntent) -> Result<ReviewedTransfer, ReviewError> {
+    use frost_vault_core::session::{ActionAuthorization, Authorization};
+    use std::collections::BTreeSet;
+    use zcash_protocol::consensus::{NetworkConstants, Parameters};
+    use zcash_protocol::value::MAX_MONEY;
+    let fail = |reason| ReviewError::Impossible { reason };
+    let shape = crate::PcztShape::of(pczt);
+    crate::gate::check_transfer(&shape).map_err(|_| fail("unsupported transaction version, branch or pool"))?;
+    let header = header(pczt);
+    let migrating = matches!(intent.kind, TransferKind::Migration { .. });
+    if let TransferKind::Migration {
+        target_fvk,
+        trusted_fingerprint,
+        diversifier_index,
+    } = &intent.kind
+    {
+        let target = FullViewingKey::from_bytes(target_fvk).ok_or(ReviewError::InvalidViewingKey)?;
+        if vault_keyset::fingerprint_from_fvk(target_fvk, intent.network) != *trusted_fingerprint
+            || target.address_at(*diversifier_index, Scope::External).to_raw_address_bytes() != intent.receiver
+        {
+            return Err(fail("migration destination does not match the confirmed keyset"));
+        }
+    }
+    if header.tx_version != intent.tx_version
+        || migrating != (shape.orchard_actions != 0)
+        || shape.ironwood_actions == 0
+        || header.coin_type != intent.network.network_type().coin_type()
+        || header.consensus_branch_id != intent.branch_id
+        || header.expiry_height != intent.expiry_height
+    {
+        return Err(fail("transaction pools, network, branch or expiry do not match"));
+    }
+    let signer = pczt::roles::signer::Signer::new(pczt.clone()).map_err(|_| fail("invalid PCZT"))?;
+    let mut destination = review_bundle(pczt, source_fvk, ValuePool::Ironwood, Some(&signer))?;
+    let mut outputs = std::mem::take(&mut destination.outputs)
+        .into_iter()
+        .filter(|o| o.value != 0)
+        .collect::<Vec<_>>();
+    let (source, pool, fee) = if migrating {
+        let orchard = review_bundle(pczt, source_fvk, ValuePool::Orchard, Some(&signer))?;
+        if !destination.spends.is_empty() || orchard.outputs.iter().any(|o| o.value != 0) {
+            return Err(fail("unexpected spend or change in migration"));
+        }
+        let fee = orchard.balance + destination.balance;
+        (orchard, ValuePool::Orchard, fee)
+    } else {
+        let fee = destination.balance;
+        (destination, ValuePool::Ironwood, fee)
+    };
+    let expected: BTreeSet<_> = intent.nullifiers.iter().copied().collect();
+    if expected.is_empty()
+        || expected.len() != intent.nullifiers.len()
+        || source.spends.len() != expected.len()
+        || source.spends.iter().map(|s| s.nullifier).collect::<BTreeSet<_>>() != expected
+    {
+        return Err(fail("spends do not match the selected notes"));
+    }
+    let total = source
+        .spends
+        .iter()
+        .try_fold(0u64, |n, s| n.checked_add(s.value))
+        .ok_or_else(|| fail("input overflow"))?;
+    if total > MAX_MONEY || fee != i128::from(intent.fee) {
+        return Err(fail("transaction value or fee does not match"));
+    }
+    let empty = |output: &ReviewedOutput| matches!(&output.memo, MemoReview::Read(m) if m.first() == Some(&0xf6) && m[1..].iter().all(|&b| b == 0));
+    if let TransferKind::Payment {
+        change: Some((address, amount)),
+        ..
+    } = &intent.kind
+    {
+        let index = outputs
+            .iter()
+            .position(|o| o.is_change && &o.recipient == address && &o.value == amount && empty(o))
+            .ok_or_else(|| fail("missing or incorrect change"))?;
+        outputs.swap_remove(index);
+    }
+    if outputs.len() != 1 {
+        return Err(fail("missing or additional payment"));
+    }
+    let output = outputs.pop().expect("one output");
+    let memo_matches = match &intent.kind {
+        TransferKind::Migration { .. } => empty(&output),
+        TransferKind::Payment { memo, .. } => matches!(&output.memo, MemoReview::Read(m) if m.as_slice() == memo.as_slice()),
+    };
+    if output.recipient != intent.receiver || output.value != intent.amount || !memo_matches {
+        return Err(fail("unexpected receiver, amount or memo"));
+    }
+    let actions = source
+        .material
+        .into_iter()
+        .map(|m| {
+            Ok(ActionAuthorization {
+                pool: match pool {
+                    ValuePool::Orchard => 0,
+                    ValuePool::Ironwood => 1,
+                },
+                index: m.action_index,
+                digest: action_digest(&signer, pool, m.action_index as usize)?,
+                alpha: m.alpha,
+            })
+        })
+        .collect::<Result<Vec<_>, ReviewError>>()?;
+    Ok(ReviewedTransfer {
+        spends: source.spends,
+        destination: output,
+        fee: intent.fee,
+        authorization: Authorization {
+            group: source_fvk[..32].try_into().expect("ak"),
+            account: *source_fvk,
+            coin_type: header.coin_type,
+            branch: header.consensus_branch_id,
+            version: header.tx_version,
+            actions,
+        },
+        fillers: pczt::roles::signer::extract_orchard_spend_auth_signatures(pczt),
+    })
+}
+
+fn header(pczt: &Pczt) -> ReviewHeader {
+    let global = pczt.global();
+    ReviewHeader {
+        tx_version: *global.tx_version(),
+        version_group_id: *global.version_group_id(),
+        consensus_branch_id: *global.consensus_branch_id(),
+        expiry_height: *global.expiry_height(),
+        coin_type: *global.coin_type(),
+    }
+}
+
+struct ReviewedBundle {
+    outputs: Vec<ReviewedOutput>,
+    spends: Vec<ReviewedSpend>,
+    material: Vec<crate::SpendMaterial>,
+    balance: i128,
+}
+
+fn review_bundle(pczt: &Pczt, fvk_bytes: &[u8; 96], pool: ValuePool, signer: Option<&pczt::roles::signer::Signer>) -> Result<ReviewedBundle, ReviewError> {
+    let bundle = match pool {
+        ValuePool::Orchard => pczt.orchard(),
+        ValuePool::Ironwood => pczt.ironwood(),
+    };
     let fvk = FullViewingKey::from_bytes(fvk_bytes).ok_or(ReviewError::InvalidViewingKey)?;
     // The group key this viewing key belongs to; every "is this action ours" check below derives from it.
     let mut fvk_ak = [0u8; 32];
@@ -182,93 +402,98 @@ pub fn review(pczt: &Pczt, fvk_bytes: &[u8; 96]) -> Result<Review, ReviewError> 
     // protocol types carrying the note fields. It is the same oracle the coordinator uses for `alpha`.
     let mut spend_facts: Vec<SpendFacts> = Vec::new();
     use ff::PrimeField;
-    let mut memos: Vec<MemoReview> = vec![MemoReview::NotReadable; pczt.ironwood().actions().len()];
+    let mut memos: Vec<MemoReview> = vec![MemoReview::NotReadable; bundle.actions().len()];
     let mut spend_error: Option<ReviewError> = None;
-    Verifier::new(pczt.clone())
-        .with_ironwood::<(), _>(|bundle| {
-            for (index, action) in bundle.actions().iter().enumerate() {
-                // The per-action value commitment must open to this action's own values. Without this a
-                // coordinator could show one amount while committing to another. Missing inputs are reported
-                // as missing fields rather than as mismatches: an unverifiable PCZT is a different complaint
-                // from a lying one.
-                let missing = if action.output().value().is_none() {
-                    Some(("output value", action.output().value().is_none()))
-                } else if action.spend().value().is_none() {
-                    Some(("spend value", true))
-                } else if action.rcv().is_none() {
-                    Some(("spend rcv", true))
-                } else {
-                    None
-                };
-                if let Some((field, _)) = missing {
-                    spend_error = Some(ReviewError::MissingField {
-                        action_index: index as u32,
-                        field,
-                    });
-                    return Ok(());
-                }
-                if action.verify_cv_net().is_err() {
-                    spend_error = Some(ReviewError::ValueCommitmentMismatch { action_index: index as u32 });
-                    return Ok(());
-                }
-                memos[index] = recover_memo(action);
-                let index = index as u32;
-                let spend = action.spend();
-                let (Some(value), Some(recipient), Some(rho), Some(rseed)) = (spend.value(), spend.recipient(), spend.rho(), spend.rseed()) else {
-                    spend_error = Some(ReviewError::MissingField {
-                        action_index: index,
-                        field: "spend note fields",
-                    });
-                    return Ok(());
-                };
-                let Some(alpha) = spend.alpha() else {
-                    spend_error = Some(ReviewError::MissingField {
-                        action_index: index,
-                        field: "spend alpha",
-                    });
-                    return Ok(());
-                };
-                let mut alpha_bytes = [0u8; 32];
-                alpha_bytes.copy_from_slice(&alpha.to_repr());
-                spend_facts.push(SpendFacts {
-                    nullifier: spend.nullifier().to_bytes(),
-                    alpha: alpha_bytes,
-                    signed: spend.spend_auth_sig().is_some(),
-                    value: value.inner(),
-                    recipient: recipient.to_raw_address_bytes(),
-                    rho: *rho,
-                    rseed: *rseed,
-                    spend_version: *spend.note_version(),
-                    output_version: *action.output().note_version(),
+    let read = |bundle: &orchard::pczt::Bundle| {
+        bundle.verify_cross_address_restriction()?;
+        for (index, action) in bundle.actions().iter().enumerate() {
+            // The per-action value commitment must open to this action's own values. Without this a
+            // coordinator could show one amount while committing to another. Missing inputs are reported
+            // as missing fields rather than as mismatches: an unverifiable PCZT is a different complaint
+            // from a lying one.
+            let missing = if action.output().value().is_none() {
+                Some("output value")
+            } else if action.spend().value().is_none() {
+                Some("spend value")
+            } else if action.rcv().is_none() {
+                Some("spend rcv")
+            } else {
+                None
+            };
+            if let Some(field) = missing {
+                spend_error = Some(ReviewError::MissingField {
+                    action_index: index as u32,
+                    field,
                 });
+                return Ok(());
             }
-            Ok(())
-        })
-        .map_err(|_| ReviewError::Impossible {
-            reason: "the PCZT could not be read by the verifier role",
-        })?;
+            if action.verify_cv_net().is_err() {
+                spend_error = Some(ReviewError::ValueCommitmentMismatch { action_index: index as u32 });
+                return Ok(());
+            }
+            memos[index] = recover_memo(action, pool);
+            let index = index as u32;
+            let spend = action.spend();
+            if let (Some(signer), Some(sig)) = (signer, spend.spend_auth_sig()) {
+                if !action_digest(signer, pool, index as usize).is_ok_and(|digest| spend.rk().verify(&digest, sig).is_ok()) {
+                    spend_error = Some(ReviewError::Malformed {
+                        action_index: index,
+                        field: "spend authorization signature",
+                    });
+                    return Ok(());
+                }
+            }
+            let (Some(value), Some(recipient), Some(rho), Some(rseed)) = (spend.value(), spend.recipient(), spend.rho(), spend.rseed()) else {
+                spend_error = Some(ReviewError::MissingField {
+                    action_index: index,
+                    field: "spend note fields",
+                });
+                return Ok(());
+            };
+            let Some(alpha) = spend.alpha() else {
+                spend_error = Some(ReviewError::MissingField {
+                    action_index: index,
+                    field: "spend alpha",
+                });
+                return Ok(());
+            };
+            let mut alpha_bytes = [0u8; 32];
+            alpha_bytes.copy_from_slice(&alpha.to_repr());
+            spend_facts.push(SpendFacts {
+                nullifier: spend.nullifier().to_bytes(),
+                alpha: alpha_bytes,
+                signed: spend.spend_auth_sig().is_some(),
+                value: value.inner(),
+                recipient: recipient.to_raw_address_bytes(),
+                rho: *rho,
+                rseed: *rseed,
+                spend_version: *spend.note_version(),
+                output_version: *action.output().note_version(),
+            });
+        }
+        Ok(())
+    };
+    let verifier = Verifier::new(pczt.clone());
+    match pool {
+        ValuePool::Orchard => verifier.with_orchard::<(), _>(read),
+        ValuePool::Ironwood => verifier.with_ironwood::<(), _>(read),
+    }
+    .map_err(|_| ReviewError::Impossible {
+        reason: "the PCZT could not be read by the verifier role",
+    })?;
     if let Some(error) = spend_error {
         return Err(error);
     }
 
-    let bundle = pczt.ironwood();
     if bundle.actions().len() != spend_facts.len() {
         return Err(ReviewError::Impossible {
             reason: "the bundle's action count disagrees with the verifier's view",
         });
     }
 
-    let global = pczt.global();
-    let header = ReviewHeader {
-        tx_version: *global.tx_version(),
-        version_group_id: *global.version_group_id(),
-        consensus_branch_id: *global.consensus_branch_id(),
-        expiry_height: *global.expiry_height(),
-        coin_type: *global.coin_type(),
-    };
-
     let mut outputs = Vec::with_capacity(spend_facts.len());
     let mut spends = Vec::with_capacity(spend_facts.len());
+    let mut material = Vec::new();
     let mut declared_net: i128 = 0;
 
     for (index, (action, facts)) in bundle.actions().iter().zip(spend_facts).enumerate() {
@@ -327,6 +552,18 @@ pub fn review(pczt: &Pczt, fvk_bytes: &[u8; 96]) -> Result<Review, ReviewError> 
             }
         }
         if !padding {
+            if signer.is_some() {
+                if facts.signed {
+                    return Err(ReviewError::Impossible {
+                        reason: "vault spend already signed",
+                    });
+                }
+                material.push(crate::SpendMaterial {
+                    action_index: index,
+                    alpha: facts.alpha,
+                    rk: expected_rk,
+                });
+            }
             spends.push(ReviewedSpend {
                 action_index: index,
                 nullifier: facts.nullifier,
@@ -406,7 +643,7 @@ pub fn review(pczt: &Pczt, fvk_bytes: &[u8; 96]) -> Result<Review, ReviewError> 
             value: out_value,
             is_change,
             // The memo reaches a signer already encrypted to the recipient; see `MemoReview`.
-            memo: memos.get(index as usize).cloned().unwrap_or(MemoReview::NotReadable),
+            memo,
         });
         // A padding spend contributes nothing; counting it would break the balance for no reason.
         if !padding {
@@ -421,7 +658,6 @@ pub fn review(pczt: &Pczt, fvk_bytes: &[u8; 96]) -> Result<Review, ReviewError> 
         });
     }
 
-    // Shielded-only transaction, so the fee is whatever the bundle says left the wallet.
     let (magnitude, negative) = *bundle.value_sum();
     let value_balance = if negative { -(magnitude as i128) } else { magnitude as i128 };
     if declared_net != value_balance {
@@ -430,24 +666,11 @@ pub fn review(pczt: &Pczt, fvk_bytes: &[u8; 96]) -> Result<Review, ReviewError> 
             committed: value_balance,
         });
     }
-    // A vault spend moves value out of the pool: a negative balance would mean value was added.
-    if value_balance < 0 {
-        return Err(ReviewError::Impossible {
-            reason: "a spend cannot add value to the shielded pool",
-        });
-    }
-    let fee = value_balance as u64;
-
-    let change_total = outputs.iter().filter(|o| o.is_change).fold(0u64, |acc, o| acc.saturating_add(o.value));
-    let sent_total = outputs.iter().filter(|o| !o.is_change).fold(0u64, |acc, o| acc.saturating_add(o.value));
-
-    Ok(Review {
-        header,
+    Ok(ReviewedBundle {
         outputs,
         spends,
-        sent_total,
-        change_total,
-        fee,
+        material,
+        balance: value_balance,
     })
 }
 
@@ -489,19 +712,22 @@ pub fn user_address_names(declared: &str, raw_receiver: &[u8; 43]) -> bool {
 /// check the commitment — gives a third route that needs no viewing key at all: re-derive the ephemeral
 /// secret and decrypt directly. If the fields needed for that are absent, or decryption fails, the memo is
 /// reported as unreadable rather than assumed empty.
-fn recover_memo(action: &orchard::pczt::Action) -> MemoReview {
-    use orchard::note_encryption::IronwoodDomain;
+fn recover_memo(action: &orchard::pczt::Action, pool: ValuePool) -> MemoReview {
+    use orchard::note_encryption::{IronwoodDomain, OrchardDomain};
     use zcash_note_encryption::{try_output_recovery_with_pkd_esk, Domain};
 
     let Some(note) = output_note(action) else {
         return MemoReview::NotReadable;
     };
-    let domain = IronwoodDomain::for_pczt_action(action);
     let pk_d = IronwoodDomain::get_pk_d(&note);
     let Some(esk) = IronwoodDomain::derive_esk(&note) else {
         return MemoReview::NotReadable;
     };
-    match try_output_recovery_with_pkd_esk(&domain, pk_d, esk, action) {
+    let recovered = match pool {
+        ValuePool::Orchard => try_output_recovery_with_pkd_esk(&OrchardDomain::for_pczt_action(action), pk_d, esk, action),
+        ValuePool::Ironwood => try_output_recovery_with_pkd_esk(&IronwoodDomain::for_pczt_action(action), pk_d, esk, action),
+    };
+    match recovered {
         Some((_, _, memo)) => MemoReview::Read(memo.to_vec()),
         None => MemoReview::NotReadable,
     }

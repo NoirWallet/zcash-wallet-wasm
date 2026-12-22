@@ -16,6 +16,80 @@ use std::sync::Mutex;
 use crate::error::{bad_input, proto};
 use crate::{session_id16, NoirError};
 
+/// Supply the confirmed destination keyset from device storage independently of the PCZT.
+#[derive(uniffi::Enum)]
+pub enum VaultTransferKind {
+    Migration {
+        target_fvk: Vec<u8>,
+        trusted_fingerprint: Vec<u8>,
+        diversifier_index: u32,
+    },
+    Payment {
+        memo: Vec<u8>,
+        change_receiver: Vec<u8>,
+        change_amount: u64,
+    },
+}
+
+#[derive(uniffi::Record)]
+pub struct VaultTransferIntent {
+    pub network: crate::VaultNetwork,
+    pub tx_version: u32,
+    pub branch_id: u32,
+    pub expiry_height: u32,
+    pub nullifiers: Vec<Vec<u8>>,
+    pub receiver: Vec<u8>,
+    pub amount: u64,
+    pub fee: u64,
+    pub kind: VaultTransferKind,
+}
+
+fn fixed<const N: usize>(bytes: Vec<u8>) -> Result<[u8; N], NoirError> {
+    bytes.try_into().map_err(|_| crate::bad_input_msg("incorrect transfer field length"))
+}
+
+impl TryFrom<VaultTransferIntent> for pczt_signer_core::TransferIntent {
+    type Error = NoirError;
+
+    fn try_from(value: VaultTransferIntent) -> Result<Self, NoirError> {
+        use pczt_signer_core::TransferKind;
+        let kind = match value.kind {
+            VaultTransferKind::Migration {
+                target_fvk,
+                trusted_fingerprint,
+                diversifier_index,
+            } => TransferKind::Migration {
+                target_fvk: fixed(target_fvk)?,
+                trusted_fingerprint: fixed(trusted_fingerprint)?,
+                diversifier_index,
+            },
+            VaultTransferKind::Payment {
+                memo,
+                change_receiver,
+                change_amount,
+            } => TransferKind::Payment {
+                memo: Box::new(fixed(memo)?),
+                change: if change_receiver.is_empty() && change_amount == 0 {
+                    None
+                } else {
+                    Some((fixed(change_receiver)?, change_amount))
+                },
+            },
+        };
+        Ok(Self {
+            network: crate::keyset::consensus_network(value.network),
+            tx_version: value.tx_version,
+            branch_id: value.branch_id,
+            expiry_height: value.expiry_height,
+            nullifiers: value.nullifiers.into_iter().map(fixed).collect::<Result<_, _>>()?,
+            receiver: fixed(value.receiver)?,
+            amount: value.amount,
+            fee: value.fee,
+            kind,
+        })
+    }
+}
+
 /// The material from SIGN_PAYLOAD that has to be verified.
 #[derive(uniffi::Record)]
 pub struct SignPayloadMaterial {
@@ -38,6 +112,30 @@ struct Inner {
 
 #[uniffi::export]
 impl SignerSession {
+    /// Verify the selected notes, outputs, fees and signing key before committing any nonce.
+    #[uniffi::constructor]
+    pub fn for_transfer(
+        session_id: Vec<u8>,
+        my_slot: u8,
+        participants: u16,
+        threshold: u16,
+        signers: Vec<u8>,
+        key_package: Vec<u8>,
+        source_fvk: Vec<u8>,
+        pczt: Vec<u8>,
+        intent: VaultTransferIntent,
+    ) -> Result<Self, NoirError> {
+        let key_package = zeroize::Zeroizing::new(key_package);
+        let key_package = KeyPackage::deserialize(&key_package).map_err(proto)?;
+        let cfg = frost_vault_core::session::SessionConfig::for_roster(session_id16(&session_id)?, participants, threshold, signers).map_err(proto)?;
+        let pczt = pczt::Pczt::parse(&pczt).map_err(proto)?;
+        let review = pczt_signer_core::review_transfer(&pczt, &fixed(source_fvk)?, &intent.try_into()?).map_err(proto)?;
+        let session = CoreSession::new_bound(cfg, my_slot, &key_package, review.authorization().clone()).map_err(proto)?;
+        Ok(Self {
+            inner: Mutex::new(Inner { session, key_package }),
+        })
+    }
+
     /// `my_slot` is this device's slot in the roster (from 0); `participants` is the roster size.
     #[uniffi::constructor]
     pub fn new(session_id: Vec<u8>, my_slot: u8, participants: u16, key_package: Vec<u8>) -> Result<Self, NoirError> {
@@ -65,6 +163,12 @@ impl SignerSession {
         let env = Envelope::decode(&envelope).map_err(bad_input)?;
         let material = self.inner.lock().map_err(|_| poisoned())?.session.on_payload(&env).map_err(proto)?;
         Ok(SignPayloadMaterial { sighash: material.sighash.to_vec(), alphas: material.alphas.iter().map(|a| a.to_vec()).collect() })
+    }
+
+    /// Check a payload against the transfer verified by `for_transfer`.
+    pub fn bound_payload(&self, envelope: Vec<u8>) -> Result<(), NoirError> {
+        let env = Envelope::decode(&envelope).map_err(bad_input)?;
+        self.inner.lock().map_err(|_| poisoned())?.session.on_bound_payload(&env).map_err(proto)
     }
 
     /// Record that the user approved. Only after this can a signature share be produced.

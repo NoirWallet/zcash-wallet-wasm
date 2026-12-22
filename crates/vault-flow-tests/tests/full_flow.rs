@@ -25,6 +25,148 @@ use zcash_protocol::consensus::Network;
 
 const SESSION: [u8; SESSION_ID_LEN] = [0xC7u8; SESSION_ID_LEN];
 
+#[derive(Clone, Copy, Debug)]
+struct TestUpgrade;
+impl zcash_protocol::consensus::Parameters for TestUpgrade {
+    fn network_type(&self) -> zcash_protocol::consensus::NetworkType {
+        zcash_protocol::consensus::NetworkType::Test
+    }
+    fn activation_height(&self, nu: zcash_protocol::consensus::NetworkUpgrade) -> Option<zcash_protocol::consensus::BlockHeight> {
+        use zcash_protocol::consensus::NetworkUpgrade;
+        if nu == NetworkUpgrade::Nu8 {
+            Network::TestNetwork.activation_height(NetworkUpgrade::Nu7).map(|h| h + 1)
+        } else {
+            Network::TestNetwork.activation_height(nu)
+        }
+    }
+}
+
+#[test]
+fn reviewed_transfers_survive_proof_stripping_and_threshold_signing() {
+    use pczt_signer_core::{review_transfer, TransferIntent, TransferKind};
+    use zcash_primitives::transaction::fees::zip317;
+    use zcash_protocol::consensus::{BranchId, NetworkUpgrade, Parameters};
+    let network = Network::TestNetwork;
+    for (participants, threshold, pool, upgrade) in [
+        (2, 2, ValuePool::Orchard, NetworkUpgrade::Nu6_3),
+        (3, 2, ValuePool::Orchard, NetworkUpgrade::Nu8),
+        (3, 3, ValuePool::Ironwood, NetworkUpgrade::Nu8),
+    ] {
+        let dkg = run_dkg(participants, threshold, &mut FrostRng).unwrap();
+        let ak = dkg.group_verifying_key().unwrap();
+        let old = VaultKeyset::derive(&ak, &qsk(), network, 0).unwrap();
+        let (new, _) = VaultKeyset::derive_zip2005(&ak, &[42; 32], network, 0).unwrap();
+        let source = if pool == ValuePool::Orchard { old.fvk } else { new.fvk };
+        let destination = orchard::Address::from_raw_address_bytes(&new.raw_address).unwrap();
+        let height = TestUpgrade.activation_height(upgrade).unwrap() + 1;
+        let fee = zip317::minimum_fee(&TestUpgrade, height).into_u64();
+        let amount = 1_000_000 - fee;
+        let change = (pool == ValuePool::Ironwood).then_some(500_000);
+        let (pczt, nullifiers) =
+            vault_pczt::fixture::transfer_pczt(TestUpgrade, height, &source, pool, destination, 1_000_000, amount, change, UnwrapErr(SysRng))
+                .expect("build PCZT");
+        let branch = BranchId::for_height(&TestUpgrade, height);
+        let mut empty = Box::new([0; 512]);
+        empty[0] = 0xf6;
+        let intent = TransferIntent {
+            tx_version: if upgrade == NetworkUpgrade::Nu8 { 7 } else { 6 },
+            network,
+            branch_id: branch.into(),
+            expiry_height: *pczt.global().expiry_height(),
+            nullifiers,
+            receiver: new.raw_address,
+            amount,
+            fee,
+            kind: if pool == ValuePool::Orchard {
+                TransferKind::Migration {
+                    target_fvk: new.fvk,
+                    trusted_fingerprint: new.fingerprint,
+                    diversifier_index: 0,
+                }
+            } else {
+                TransferKind::Payment {
+                    memo: empty,
+                    change: change.map(|value| {
+                        let fvk = orchard::keys::FullViewingKey::from_bytes(&source).unwrap();
+                        (fvk.address_at(0u32, orchard::keys::Scope::Internal).to_raw_address_bytes(), value)
+                    }),
+                }
+            },
+        };
+        let prepared = vault_pczt::prepare_transfer(pczt, &source, &intent, UnwrapErr(SysRng)).unwrap_or_else(|e| panic!("{upgrade:?} {pool:?}: {e:?}"));
+        let remote = Pczt::parse(&prepared.transport).unwrap();
+        assert!(prepared.transport.len() < prepared.kept.clone().serialize().unwrap().len());
+        if upgrade == NetworkUpgrade::Nu8 {
+            assert_eq!(*remote.global().tx_version(), 7);
+            assert!(pczt_signer_core::shielded_sighash(remote.clone()).is_err());
+            if pool == ValuePool::Ironwood {
+                let actions = &prepared.reviewed.authorization().actions;
+                assert_eq!(actions.len(), 2);
+                assert_ne!(actions[0].digest, actions[1].digest);
+                let mut wrong = intent.clone();
+                if let TransferKind::Payment { change, .. } = &mut wrong.kind {
+                    *change = Some((new.raw_address, 500_000));
+                    assert!(review_transfer(&remote, &source, &wrong).is_err());
+                }
+            }
+        }
+        let subsets = if threshold == 2 && participants == 3 {
+            vec![vec![0, 1], vec![0, 2], vec![1, 2]]
+        } else {
+            vec![(0..participants as u8).collect()]
+        };
+        for (round, signers) in subsets.into_iter().enumerate() {
+            let cfg = SessionConfig {
+                session_id: [round as u8 + 1; 16],
+                participants,
+                threshold,
+                signers,
+                identifiers: roster(&dkg.identifiers),
+            };
+            let mut coordinator = CoordinatorSession::new_bound(cfg.clone(), dkg.pubkeys.clone(), prepared.reviewed.authorization().clone()).unwrap();
+            let mut devices = BTreeMap::new();
+            for init in coordinator.init().unwrap() {
+                let slot = init.recipient;
+                let key = &dkg.key_packages[&cfg.identifiers[&slot]];
+                let local = review_transfer(&remote, &source, &intent).unwrap();
+                let mut device = SignerSession::new_bound(cfg.clone(), slot, key, local.authorization().clone()).unwrap();
+                let mut interrupted = SignerSession::new_bound(cfg.clone(), slot, key, local.authorization().clone()).unwrap();
+                let previous = interrupted.on_init(&init, key, &mut FrostRng).unwrap();
+                drop(interrupted);
+                let response = device.on_init(&init, key, &mut FrostRng).unwrap();
+                assert_ne!(previous.payload, response.payload, "a restarted device must use fresh commitments");
+                let mut replay = response.clone();
+                replay.session_id[0] ^= 1;
+                assert!(coordinator.on_commitments(&replay).is_err());
+                coordinator.on_commitments(&response).unwrap();
+                assert!(coordinator.on_commitments(&response).is_err());
+                devices.insert(slot, device);
+            }
+            coordinator.prepare_bound_payload().unwrap();
+            for env in coordinator.payloads().unwrap() {
+                let key = &dkg.key_packages[&cfg.identifiers[&env.recipient]];
+                let device = devices.get_mut(&env.recipient).unwrap();
+                assert!(device.on_payload(&env).is_err());
+                device.on_bound_payload(&env).unwrap();
+                assert!(device.share(key).is_err());
+                device.approve().unwrap();
+                coordinator.on_share(&device.share(key).unwrap()).unwrap();
+                assert!(device.share(key).is_err());
+            }
+            let signatures = coordinator.aggregate().unwrap();
+            if signatures.len() == 2 {
+                assert!(prepared
+                    .reviewed
+                    .apply_signatures(prepared.kept.clone(), &[signatures[1], signatures[0]])
+                    .is_err());
+            }
+            let signed = prepared.reviewed.apply_signatures(prepared.kept.clone(), &signatures).unwrap();
+            let (id, bytes) = extract(&signed);
+            assert_eq!(zcash_primitives::transaction::Transaction::read(bytes.as_slice(), branch).unwrap().txid(), id);
+        }
+    }
+}
+
 fn qsk() -> [u8; 32] {
     let mut k = [0u8; 32];
     k[0] = 0x42;

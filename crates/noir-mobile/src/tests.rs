@@ -96,7 +96,7 @@ fn dkg_keyset_and_signing_round_trip_for_every_mode() {
         assert_eq!(a.fvk.len(), 96);
         assert_eq!(&a.fvk[..32], c.ak.as_slice(), "the first 32 bytes of the FVK are ak");
 
-        sign_and_verify_ironwood(&c, &a.fvk, participants, threshold, chosen);
+        sign_and_verify_ironwood(&c, &a.fvk, participants, threshold, chosen, None);
     }
 }
 
@@ -129,10 +129,10 @@ fn zip2005_restored_device_signs_with_the_surviving_device() {
     let key = keyset_restore_zip2005(c.ak.clone(), recovered.fvk, recovered.qsk, network, 0).unwrap();
     assert_eq!(key.address, peer.keyset.address);
     c.devices[0].key_package = share_backup_decode(recovered.share_record, c.ak.clone(), 0).unwrap().key_package;
-    sign_and_verify_ironwood(&c, &key.fvk, 2, 2, &[0, 1]);
+    sign_and_verify_ironwood(&c, &key.fvk, 2, 2, &[0, 1], Some(&peer.keyset.raw_address));
 }
 
-fn sign_and_verify_ironwood(c: &Ceremony, fvk: &[u8], participants: u16, threshold: u16, chosen: &[u8]) {
+fn sign_and_verify_ironwood(c: &Ceremony, fvk: &[u8], participants: u16, threshold: u16, chosen: &[u8], confirmed_receiver: Option<&[u8]>) {
     let pczt = build_pczt(fvk, orchard::ValuePool::Ironwood);
     let pczt_bytes = pczt.clone().serialize().unwrap();
 
@@ -146,19 +146,29 @@ fn sign_and_verify_ironwood(c: &Ceremony, fvk: &[u8], participants: u16, thresho
     let mut signers: Vec<u8> = chosen.to_vec();
     signers.sort_unstable();
     assert_eq!(signers.len(), threshold as usize);
-    let by_slot = identifiers(participants);
-    let mut coordinator = CoordinatorSession::new(
-        SessionConfig {
-            session_id: SESSION,
-            participants,
-            threshold,
-            signers: signers.clone(),
-            identifiers: by_slot.clone(),
+    let cfg = SessionConfig::for_roster(SESSION, participants, threshold, signers.clone()).unwrap();
+    let public = PublicKeyPackage::deserialize(&c.public_key_package).unwrap();
+    let intent = |receiver: &[u8]| VaultTransferIntent {
+        network: VaultNetwork::Testnet,
+        tx_version: 6,
+        branch_id: pczt_signer_core::gate::BRANCH_NU6_3,
+        expiry_height: *pczt.global().expiry_height(),
+        nullifiers: vec![pczt.ironwood().actions()[0].spend().nullifier().to_vec()],
+        receiver: receiver.to_vec(),
+        amount: PAY,
+        fee: SPEND - PAY,
+        kind: VaultTransferKind::Payment {
+            memo: zcash_protocol::memo::MemoBytes::empty().as_array().to_vec(),
+            change_receiver: vec![],
+            change_amount: 0,
         },
-        PublicKeyPackage::deserialize(&c.public_key_package).unwrap(),
-        alphas.len(),
-    )
-    .unwrap();
+    };
+    let mut coordinator = if let Some(receiver) = confirmed_receiver {
+        let local = pczt_signer_core::review_transfer(&pczt, fvk.try_into().unwrap(), &intent(receiver).try_into().unwrap()).unwrap();
+        CoordinatorSession::new_bound(cfg, public, local.authorization().clone()).unwrap()
+    } else {
+        CoordinatorSession::new(cfg, public, alphas.len()).unwrap()
+    };
 
     // Phone side: each device stores its Key Share as a record and restores it, exercising the storage path.
     let phones: BTreeMap<u8, SignerSession> = signers
@@ -167,7 +177,15 @@ fn sign_and_verify_ironwood(c: &Ceremony, fvk: &[u8], participants: u16, thresho
             let d = &c.devices[*slot as usize];
             let record = share_backup_encode(d.key_package.clone(), d.slot, vec![d.slot; 8], vec![9; 16], c.ak.clone()).unwrap();
             let restored = share_backup_decode(record, c.ak.clone(), d.slot).unwrap();
-            (*slot, SignerSession::new(SESSION.to_vec(), d.slot, participants, restored.key_package).unwrap())
+            let device = if let Some(receiver) = confirmed_receiver {
+                SignerSession::for_transfer(
+                    SESSION.to_vec(), d.slot, participants, threshold, signers.clone(), restored.key_package,
+                    fvk.to_vec(), pczt_bytes.clone(), intent(receiver),
+                ).unwrap()
+            } else {
+                SignerSession::new(SESSION.to_vec(), d.slot, participants, restored.key_package).unwrap()
+            };
+            (*slot, device)
         })
         .collect();
 
@@ -176,16 +194,22 @@ fn sign_and_verify_ironwood(c: &Ceremony, fvk: &[u8], participants: u16, thresho
         let reply = phone.init(env.encode()).unwrap();
         coordinator.on_commitments(&Envelope::decode(&reply).unwrap()).unwrap();
     }
-    coordinator.prepare_payload(sighash, alphas.clone()).unwrap();
+    if confirmed_receiver.is_some() {
+        coordinator.prepare_bound_payload().unwrap();
+    } else {
+        coordinator.prepare_payload(sighash, alphas.clone()).unwrap();
+    }
 
     for env in coordinator.payloads().unwrap() {
         let phone = &phones[&env.recipient];
-        let material = phone.payload(env.encode()).unwrap();
-        assert_eq!(material.sighash, sighash.to_vec());
-
-        // The phone must verify before it approves.
-        let summary = pczt_verify_signing_request(pczt_bytes.clone(), c.ak.clone(), material.sighash.clone(), material.alphas.clone()).unwrap();
-        assert_eq!(summary.actions.len(), alphas.len());
+        if confirmed_receiver.is_some() {
+            phone.bound_payload(env.encode()).unwrap();
+        } else {
+            let material = phone.payload(env.encode()).unwrap();
+            assert_eq!(material.sighash, sighash.to_vec());
+            let summary = pczt_verify_signing_request(pczt_bytes.clone(), c.ak.clone(), material.sighash.clone(), material.alphas.clone()).unwrap();
+            assert_eq!(summary.actions.len(), alphas.len());
+        }
 
         // no share before approval
         assert!(phone.share().is_err(), "no share before approval");
