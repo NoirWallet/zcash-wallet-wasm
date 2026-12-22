@@ -20,6 +20,7 @@ native-sdk = ["voting", "multicore", "tokio/rt-multi-thread", "tonic/channel", "
 voting-test-fixtures = ["voting", "zcash_voting/test-fixtures"]
 bonsai-testnet = ["bonsai"]
 bonsai = [
+    "dep:bonsai-zip32", "dep:postcard", "dep:blake2b_simd",
     "zcash-verify/bonsai",
     "dep:base64", "dep:zakura-pq-keys", "dep:zakura-bonsai-protocol", "dep:zakura-bonsai-transparent",
     "dep:zakura-bonsai-primitives", "dep:zakura-bonsai-proofs", "dep:zakura-bonsai-orchard",
@@ -103,6 +104,9 @@ pczt = { path = "./librustzcash/pczt", default-features = false, features = ["or
 zip321 = { path = "./librustzcash/components/zip321" }
 
 zip32 = { version = "0.3" }
+bonsai-zip32 = { package = "zip32", version = "0.2", optional = true }
+postcard = { version = "1", default-features = false, features = ["alloc"], optional = true }
+blake2b_simd = { version = "1", optional = true }
 
 sapling = { package = "sapling-crypto", version = "=0.10.0-pre.0", default-features = false }
 orchard = { version = "=0.17.0-pre.0", default-features = false, features = ["circuit"] }
@@ -164,6 +168,7 @@ hyper-rustls = { version = "0.27", optional = true, default-features = false, fe
 hyper-util = { version = "0.1", optional = true, features = ["client-legacy", "http1", "http2", "tokio"] }
 
 [dev-dependencies]
+zakura-bonsai-script = { package = "zakura-zcash-script", git = "https://github.com/zakura-core/common.git", rev = "c5019da0691e9da47372cb8f94c1bde15d5b10f1", default-features = false }
 rand_core = "0.6"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]

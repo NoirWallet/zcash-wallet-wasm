@@ -13,6 +13,8 @@ use zcash_address::unified::{PqP2shReceiver, PqScheme, Revision};
 use zcash_keys::address::UnifiedAddress;
 use zcash_verify::{MESSAGE_CONTEXT, message_digest};
 
+pub mod multisig;
+
 #[derive(Clone)]
 struct BonsaiParameters(Network, BonsaiHeight);
 
