@@ -4894,6 +4894,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "zakura-pczt"
+version = "0.2.0-alpha.1"
+source = "git+https://github.com/zakura-core/wallet-libraries.git?rev=03ec5e85f21878f7fd43977be93e6fcf0972119c#03ec5e85f21878f7fd43977be93e6fcf0972119c"
+dependencies = [
+ "getset",
+ "postcard",
+ "rand 0.10.3",
+ "secp256k1",
+ "serde",
+ "zakura-address",
+ "zakura-note-encryption",
+ "zakura-orchard",
+ "zakura-primitives",
+ "zakura-protocol",
+ "zakura-sapling-crypto",
+ "zakura-transparent",
+ "zakura-zcash-script",
+]
+
+[[package]]
 name = "zakura-pq-keys"
 version = "0.0.1"
 source = "git+https://github.com/zakura-core/wallet-libraries.git?rev=03ec5e85f21878f7fd43977be93e6fcf0972119c#03ec5e85f21878f7fd43977be93e6fcf0972119c"
@@ -5195,6 +5215,7 @@ dependencies = [
  "web-sys",
  "web-time",
  "zakura-orchard",
+ "zakura-pczt",
  "zakura-pq-keys",
  "zakura-primitives",
  "zakura-proofs",

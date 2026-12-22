@@ -1,0 +1,310 @@
+//! Offline, PQ-only testnet payments. Every signer rebuilds the same unsigned PCZT.
+
+use super::super::read_utxos::parse_receiver;
+use super::{
+    BonsaiVault, Error, Network, NetworkUpgrade, ParameterSet, Parameters, PqKeyIndex, PqProfile, TEST_NETWORK, bonsai, failed, keys, mnemonic_seed, origin,
+};
+use rand::{rand_core::UnwrapErr, rngs::SysRng};
+use std::{collections::BTreeMap, convert::Infallible};
+use wasm_bindgen::prelude::wasm_bindgen;
+use zakura_bonsai_pczt::v3::Pczt;
+use zakura_bonsai_primitives::transaction::{
+    Transaction,
+    builder::{BuildConfig, Builder, BundlePadding, NU8_DEFAULT_TX_EXPIRY_DELTA},
+    fees::zip317::{FeeRule, GRACE_ACTIONS, P2PKH_STANDARD_OUTPUT_SIZE},
+    pq::pq_input_size,
+};
+use zakura_bonsai_protocol::{
+    consensus::{BlockHeight, BranchId},
+    value::Zatoshis,
+};
+use zakura_bonsai_transparent::bundle::OutPoint;
+
+const MAX_RELAY_BYTES: usize = 320_000;
+
+// ZIP 317 revision 3 counts 5T + P per 800 bytes. This builder has no legacy inputs.
+fn pq_fee_rule(target: u32) -> FeeRule {
+    let marginal = zcash_primitives::transaction::fees::zip317::marginal_fee(&Network::TestNetwork, target.into());
+    FeeRule::non_standard(
+        Zatoshis::from_u64(u64::from(marginal)).expect("valid marginal fee"),
+        GRACE_ACTIONS,
+        800,
+        P2PKH_STANDARD_OUTPUT_SIZE,
+    )
+    .expect("nonzero standard sizes")
+}
+
+fn invalid() -> Error {
+    Error::Generic("Invalid Bonsai vault payment".into())
+}
+
+fn rejected(e: impl std::fmt::Debug) -> Error {
+    Error::Generic(format!("Bonsai vault transaction: {e:?}"))
+}
+
+#[wasm_bindgen]
+pub struct BonsaiVaultPayment {
+    vault: BonsaiVault,
+    inputs: Vec<(Transaction, u32, PqKeyIndex)>,
+}
+
+#[wasm_bindgen]
+pub struct BonsaiVaultProposal {
+    vault: BonsaiVault,
+    indices: Vec<PqKeyIndex>,
+    pczt: Pczt,
+}
+
+#[wasm_bindgen]
+impl BonsaiVault {
+    pub fn payment(&self, confirmed_backup_hash: &[u8]) -> Result<BonsaiVaultPayment, Error> {
+        if self.hash != confirmed_backup_hash {
+            return Err(invalid());
+        }
+        Ok(BonsaiVaultPayment {
+            vault: BonsaiVault {
+                policy: self.policy.clone(),
+                hash: self.hash,
+            },
+            inputs: Vec::new(),
+        })
+    }
+}
+
+#[wasm_bindgen]
+impl BonsaiVaultPayment {
+    /// The caller verifies chain inclusion, confirmations and unspent status independently.
+    /// output_index is the transaction-wide index, including preceding legacy outputs.
+    pub fn add_input(&mut self, mut funding: &[u8], output_index: u32, address_index: u32) -> Result<u64, Error> {
+        let script = self.vault.script(address_index)?;
+        // All indices in the policy have the same threshold and script length.
+        if self.inputs.len() >= MAX_RELAY_BYTES / pq_input_size(script.script_sig_len()) {
+            return Err(invalid());
+        }
+        let tx = Transaction::read(&mut funding, BranchId::Nu8).map_err(failed)?;
+        if !funding.is_empty()
+            || tx.is_coinbase()
+            || tx.consensus_branch_id() != BranchId::Nu8
+            || self.inputs.iter().any(|(other, n, _)| *n == output_index && other.txid() == tx.txid())
+        {
+            return Err(invalid());
+        }
+        tx.check_v7_transaction_rules().map_err(rejected)?;
+        let coin = spent_output(&tx, output_index)?;
+        if coin.parameters() != ParameterSet::Bonsai || *coin.commitment() != script.commitment() {
+            return Err(invalid());
+        }
+        let value = u64::from(coin.value());
+        self.inputs.push((tx, output_index, PqKeyIndex::new(address_index).ok_or_else(invalid)?));
+        Ok(value)
+    }
+
+    /// Supply the locally approved destination and value. Change must belong to this policy.
+    pub fn prepare(self, target_height: u32, recipient: &str, amount: u64, change_index: Option<u32>) -> Result<BonsaiVaultProposal, Error> {
+        let target = BlockHeight::from_u32(target_height);
+        if self.inputs.is_empty()
+            || amount == 0
+            || target_height == 0
+            || !TEST_NETWORK.is_nu_active(NetworkUpgrade::Nu8, target)
+            || BranchId::for_height(&TEST_NETWORK, target) != BranchId::Nu8
+        {
+            return Err(invalid());
+        }
+        let expiry = target_height.checked_add(NU8_DEFAULT_TX_EXPIRY_DELTA).ok_or_else(invalid)?;
+        let recipient = parse_receiver(Network::TestNetwork, recipient)?.receiver;
+        let amount = Zatoshis::from_u64(amount).map_err(rejected)?;
+        let mut builder = Builder::new(
+            TEST_NETWORK,
+            target,
+            BuildConfig::Standard {
+                sapling_anchor: None,
+                orchard_anchor: None,
+                ironwood_anchor: None,
+                orchard_padding: BundlePadding::DEFAULT,
+                ironwood_padding: BundlePadding::DEFAULT,
+            },
+        )
+        .with_expiry_height(expiry.into());
+        let mut total = Zatoshis::ZERO;
+        let mut funding = Vec::new();
+        let mut indices = Vec::new();
+        for (tx, output_index, index) in self.inputs {
+            let coin = spent_output(&tx, output_index)?;
+            total = (total + coin.value()).ok_or_else(invalid)?;
+            builder
+                .add_transparent_pq_threshold_input::<Infallible>(&self.vault.script(index.index())?, OutPoint::new(*tx.txid().as_ref(), output_index), coin)
+                .map_err(rejected)?;
+            funding.push(tx);
+            indices.push(index);
+        }
+        builder
+            .add_transparent_pq_output::<Infallible>(ParameterSet::Bonsai, recipient.commitment(), amount)
+            .map_err(rejected)?;
+        let rule = pq_fee_rule(target_height);
+        let fee = builder.get_fee(&rule).map_err(rejected)?;
+        let change = (total - amount).and_then(|rest| rest - fee).ok_or_else(invalid)?;
+        match change_index {
+            Some(i) if u64::from(change) >= 57 => {
+                builder
+                    .add_transparent_pq_output::<Infallible>(ParameterSet::Bonsai, &self.vault.script(i)?.commitment(), change)
+                    .map_err(rejected)?;
+            }
+            None if change == Zatoshis::ZERO => (),
+            _ => return Err(invalid()),
+        }
+        let parts = builder.build_for_pczt(UnwrapErr(SysRng), &rule).map_err(rejected)?.pczt_parts;
+        let pczt = Pczt::from_parts(parts, target).map_err(rejected)?;
+        pczt.check_value_balance().map_err(rejected)?;
+        pczt.verify_spent_coins(&funding).map_err(rejected)?;
+        Ok(BonsaiVaultProposal {
+            vault: self.vault,
+            indices,
+            pczt,
+        })
+    }
+}
+
+fn spent_output(tx: &Transaction, index: u32) -> Result<zakura_bonsai_primitives::transaction::v7::PqTxOut, Error> {
+    let offset = tx.transparent_bundle().map_or(0, |b| b.vout.len());
+    let pq_index = (index as usize).checked_sub(offset).ok_or_else(invalid)?;
+    tx.pq_parts().and_then(|pq| pq.outputs().get(pq_index)).copied().ok_or_else(invalid)
+}
+
+#[wasm_bindgen]
+impl BonsaiVaultProposal {
+    pub fn fee(&self) -> u64 {
+        self.pczt.global().fee()
+    }
+
+    pub fn change(&self) -> u64 {
+        self.pczt
+            .pq_transparent()
+            .outputs()
+            .get(1)
+            .map_or(0, |output| u64::from(output.txout().value()))
+    }
+
+    /// The pinned PCZT codec predates ZIP 374's variable-length key paths. Emit only the
+    /// unsigned PQ template built above, with every ZIP 48 origin in public-key order.
+    pub fn pczt_bytes(&self) -> Result<Vec<u8>, Error> {
+        let bundle = self.pczt.pq_transparent();
+        let mut bytes = b"PCZT\x03\0\0\0".to_vec();
+        bytes.extend(postcard::to_allocvec(self.pczt.global()).map_err(failed)?);
+        bytes.extend([1, 0, 0]); // Transparent bundle, empty legacy inputs and outputs.
+        bytes.extend(postcard::to_allocvec(&bundle.inputs().len()).map_err(failed)?);
+        for (input, &index) in bundle.inputs().iter().zip(&self.indices) {
+            let coin = input.coin();
+            bytes.extend(
+                postcard::to_allocvec(&(
+                    input.prevout_txid().as_ref(),
+                    input.prevout_index(),
+                    input.sequence(),
+                    input.required_time_lock_time(),
+                    input.required_height_lock_time(),
+                    0u8,
+                    u64::from(coin.value()),
+                    coin.format(),
+                    coin.scheme(),
+                    coin.commitment(),
+                    input.body(),
+                    0u8,
+                ))
+                .map_err(failed)?,
+            );
+            let mut origins = BTreeMap::new();
+            for batch in self.vault.policy.batches() {
+                origins.insert(batch.key(index).ok_or_else(invalid)?, origin(batch, index));
+            }
+            bytes.push(origins.len() as u8);
+            for (key, origin) in origins {
+                bytes.extend_from_slice(key);
+                bytes.extend(postcard::to_allocvec(&origin).map_err(failed)?);
+            }
+            bytes.push(0); // No proprietary fields.
+        }
+        bytes.push(bundle.outputs().len() as u8);
+        for output in bundle.outputs() {
+            let coin = output.txout();
+            bytes.extend(postcard::to_allocvec(&(u64::from(coin.value()), coin.format(), coin.scheme(), coin.commitment())).map_err(failed)?);
+            bytes.extend([0; 4]); // No body, key origins, user address or proprietary fields.
+        }
+        bytes.extend([0; 3]); // No Sapling, Orchard or Ironwood bundles.
+        Ok(bytes)
+    }
+
+    /// Each one-based usage number must be reserved durably for its key before calling.
+    /// The host counts signatures across retries, copies and recovery of the seed.
+    pub fn sign(self, phrase: &str, passphrase: &str, request: &[u8], approved_fee: u64, reserved_uses: &[u32]) -> Result<Vec<u8>, Error> {
+        if approved_fee != self.fee() || reserved_uses.len() != self.indices.len() || self.pczt_bytes()? != request {
+            return Err(invalid());
+        }
+        let local = &self.vault.policy.batches()[self.vault.policy.own_cosigner()];
+        let limit = match local.profile() {
+            PqProfile::Regular => 1 << 21,
+            PqProfile::HighVolume => 1 << 28,
+        };
+        let mut previous = BTreeMap::new();
+        for (&index, &usage) in self.indices.iter().zip(reserved_uses) {
+            if usage == 0 || usage > limit || previous.insert(index.index(), usage).is_some_and(|old| usage <= old) {
+                return Err(invalid());
+            }
+        }
+        let seed = mnemonic_seed(phrase, passphrase)?;
+        let mut pczt = self.pczt;
+        let mut signatures = vec![0; self.indices.len() * bonsai::SIGNATURE_BYTES];
+        pczt.sign_bonsai(|req| {
+            let n = req.pq_input();
+            let index = self.indices[n];
+            if req.public_key() != local.key(index).ok_or_else(invalid)? {
+                return Ok::<_, Error>(None);
+            }
+            let key = keys::derive(&seed, local.account(), local.profile(), index)?;
+            if key.public_key() != req.public_key() {
+                return Err(invalid());
+            }
+            let sig = key.sign(req.digest(), req.signing_context()).map_err(rejected)?;
+            signatures[n * bonsai::SIGNATURE_BYTES..(n + 1) * bonsai::SIGNATURE_BYTES].copy_from_slice(&sig);
+            Ok(Some(sig))
+        })
+        .map_err(|_| invalid())?;
+        if pczt.pq_transparent().inputs().iter().any(|i| i.partial_signatures().len() != 1) {
+            return Err(invalid());
+        }
+        Ok(signatures)
+    }
+
+    /// Concatenate each device's reply in slot order. Verify all inputs before extracting.
+    pub fn finalize(self, slots: &[u8], replies: &[u8]) -> Result<Vec<u8>, Error> {
+        let stride = self.indices.len() * bonsai::SIGNATURE_BYTES;
+        if slots.len() != usize::from(self.vault.threshold())
+            || replies.len() != slots.len() * stride
+            || slots
+                .iter()
+                .enumerate()
+                .any(|(i, &s)| s as usize >= self.vault.participants() || slots[..i].contains(&s))
+        {
+            return Err(invalid());
+        }
+        let mut pczt = self.pczt;
+        pczt.sign_bonsai(|req| {
+            let n = req.pq_input();
+            for (position, &slot) in slots.iter().enumerate() {
+                let batch = &self.vault.policy.batches()[slot as usize];
+                if req.public_key() == batch.key(self.indices[n]).ok_or_else(invalid)? {
+                    let start = position * stride + n * bonsai::SIGNATURE_BYTES;
+                    return Ok::<_, Error>(Some(replies[start..start + bonsai::SIGNATURE_BYTES].to_vec()));
+                }
+            }
+            Ok(None)
+        })
+        .map_err(|_| invalid())?;
+        let tx = pczt.finalize().map_err(rejected)?.extract().map_err(rejected)?;
+        tx.check_v7_transaction_rules().map_err(rejected)?;
+        let mut raw = Vec::new();
+        tx.write(&mut raw).map_err(failed)?;
+        if raw.len() > MAX_RELAY_BYTES {
+            return Err(invalid());
+        }
+        Ok(raw)
+    }
+}

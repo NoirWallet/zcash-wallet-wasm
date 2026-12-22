@@ -10,6 +10,10 @@ use zakura_pq_keys::{PQ_THRESHOLD_SCRIPT_TYPE, PqKeyBatch, PqProfile, PqPublicKe
 use zcash_address::unified::{PqP2shReceiver, PqScheme, Revision};
 use zcash_keys::address::UnifiedAddress;
 
+mod keys;
+pub mod payment;
+use keys::signer;
+
 const BATCH: &[u8; 8] = b"Z48B\x01\0\0\0";
 const POLICY: &[u8; 8] = b"Z48P\x01\0\0\0";
 const TESTNET_BONSAI: [u8; 3] = [1, 0, 1];
@@ -43,16 +47,19 @@ fn read<T: DeserializeOwned + Serialize>(input: &mut &[u8]) -> Result<T, Error> 
     Ok(value)
 }
 
-fn append_list(out: &mut Vec<u8>, batch: &PqKeyBatch) -> Result<(), Error> {
-    let origin = Origin {
+fn origin(batch: &PqKeyBatch, index: PqKeyIndex) -> Origin {
+    Origin {
         fingerprint: batch.seed_fingerprint().to_bytes(),
         zip: 48,
         path_len: 5,
-        path: [1, batch.account().into(), PQ_THRESHOLD_SCRIPT_TYPE, 0, batch.start().index()],
+        path: keys::path(batch.account(), index),
         scheme: 1,
         mode: batch.profile().code(),
-    };
-    out.extend(postcard::to_allocvec(&(Some(origin), batch.count() as u32)).map_err(failed)?);
+    }
+}
+
+fn append_list(out: &mut Vec<u8>, batch: &PqKeyBatch) -> Result<(), Error> {
+    out.extend(postcard::to_allocvec(&(Some(origin(batch, batch.start())), batch.count() as u32)).map_err(failed)?);
     for key in batch.keys() {
         out.extend_from_slice(key);
     }
@@ -177,12 +184,6 @@ fn policy_hash(encoded: &[u8]) -> [u8; 32] {
         .as_bytes()
         .try_into()
         .expect("32-byte policy hash")
-}
-
-fn signer(seed: &SecretVec<u8>) -> Result<SeedPqSigner<'_>, Error> {
-    // Offline derivation only. Chain readiness is checked by the wallet when spending.
-    let height = TEST_NETWORK.activation_height(NetworkUpgrade::Nu8).ok_or(Error::BonsaiActivationUnknown)?;
-    SeedPqSigner::new(seed, &TEST_NETWORK, height).map_err(failed)
 }
 
 fn testnet(network: &str) -> Result<(), Error> {
@@ -362,11 +363,10 @@ impl BonsaiVault {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{NetworkType, read_utxos::parse_receiver};
+    use super::super::read_utxos::parse_receiver;
     use super::*;
     use zakura_bonsai_script::interpreter::CallbackTransactionSignatureChecker;
     use zakura_bonsai_transparent::pq::output::PqOutput;
-    use zakura_pq_keys::{PqThresholdKeyOrigin, derive_threshold_key_material};
 
     const PHRASE: &str = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
     const DIGEST: [u8; 32] = [42; 32];
@@ -376,14 +376,8 @@ mod tests {
     }
 
     fn signature(device: &str) -> Vec<u8> {
-        let origin = PqThresholdKeyOrigin {
-            network: NetworkType::Test,
-            account: AccountId::ZERO,
-            profile: PqProfile::Regular,
-            index: PqKeyIndex::ZERO,
-        };
-        let material = derive_threshold_key_material(&mnemonic_seed(PHRASE, device).unwrap(), &origin).unwrap();
-        bonsai::SigningKey::from_seed(bonsai::KeyMode::Regular, material.expose_secret())
+        keys::derive(&mnemonic_seed(PHRASE, device).unwrap(), AccountId::ZERO, PqProfile::Regular, PqKeyIndex::ZERO)
+            .unwrap()
             .sign(&DIGEST, SIGNING_CONTEXT)
             .unwrap()
     }
@@ -429,6 +423,14 @@ mod tests {
     #[test]
     fn restore_checks_order_local_keys_and_the_confirmed_backup() {
         let (a, b) = (batch("a", 2), batch("b", 1));
+        // An early testnet implementation omitted the external branch while
+        // disclosing a five-element origin. Never silently reinterpret its backup.
+        let seed = mnemonic_seed(PHRASE, "a").unwrap();
+        let mut legacy = SeedPqSigner::new(&seed, &TEST_NETWORK, TEST_NETWORK.activation_height(NetworkUpgrade::Nu8).unwrap()).unwrap();
+        let old = PqKeyBatch::export(&mut legacy, AccountId::ZERO, PqProfile::Regular, PqKeyIndex::ZERO, 1).unwrap();
+        let old_policy = PqThresholdPolicy::accept(2, vec![old, decode_batch(&b).unwrap()], 0, &mut legacy).unwrap();
+        let encoded = encode_policy(&old_policy).unwrap();
+        assert!(BonsaiVault::restore("test", PHRASE, "a", 0, &encoded, &policy_hash(&encoded)).is_err());
         let setup = |first: &[u8], second: &[u8], own| BonsaiVault::from_batches("test", PHRASE, "a", 2, own, first, second, None);
         let vault = setup(&a, &b, 0).unwrap();
         let backup = vault.policy_bytes().unwrap();
@@ -479,8 +481,94 @@ mod tests {
     }
 
     #[test]
+    fn two_devices_review_and_authorize_every_input_of_one_v7_payment() {
+        use zakura_bonsai_primitives::transaction::{
+            Authorized, Transaction, TransactionData,
+            v7::{PqParts, PqTxIn, PqTxOut, V7Fields},
+        };
+        use zakura_bonsai_protocol::{consensus::BranchId, value::Zatoshis};
+        use zakura_bonsai_transparent::{address::Script, bundle::OutPoint};
+
+        let [a, b, c] = ["a", "b", "c"].map(|device| batch(device, 2));
+        let alice = BonsaiVault::from_batches("test", PHRASE, "a", 2, 0, &a, &b, Some(c)).unwrap();
+        let hash = alice.policy_hash();
+        let carol = BonsaiVault::restore("test", PHRASE, "c", 2, &alice.policy_bytes().unwrap(), &hash).unwrap();
+        let recipient = super::super::address_for_key(Network::TestNetwork, &[19; 40]).unwrap();
+        let coins: Vec<_> = (0..2)
+            .map(|i| PqTxOut::new(Zatoshis::const_from_u64(1_000_000), ParameterSet::Bonsai, alice.script(i).unwrap().commitment()))
+            .collect();
+        let funding = TransactionData::<Authorized>::from_parts_v7_with_pq(
+            BranchId::Nu8,
+            0,
+            4_726_210.into(),
+            None,
+            None,
+            None,
+            None,
+            V7Fields::default(),
+            Some(PqParts::from_parts(
+                vec![PqTxIn::from_parts(OutPoint::new([9; 32], 0), Script::default(), u32::MAX)],
+                coins.clone(),
+            )),
+        )
+        .unwrap()
+        .freeze()
+        .unwrap();
+        let mut raw = Vec::new();
+        funding.write(&mut raw).unwrap();
+        let build = |vault: &BonsaiVault, amount| {
+            let mut payment = vault.payment(&hash).unwrap();
+            payment.add_input(&raw, 0, 0).unwrap();
+            payment.add_input(&raw, 1, 1).unwrap();
+            payment.prepare(4_726_201, &recipient, amount, Some(1)).unwrap()
+        };
+        let mut payment = alice.payment(&hash).unwrap();
+        assert!(payment.add_input(&raw, 0, 1).is_err());
+        payment.add_input(&raw, 0, 0).unwrap();
+        assert!(payment.add_input(&raw, 0, 0).is_err());
+        let proposal = build(&alice, 1_500_000);
+        let request = proposal.pczt_bytes().unwrap();
+        let fee = proposal.fee();
+        // Two ZIP 48 2-of-3 inputs of 15,806 bytes cost 40 logical actions.
+        assert_eq!(fee, 40_000);
+        assert_eq!(fee + proposal.change(), 500_000);
+        assert!(build(&carol, 1_500_001).sign(PHRASE, "c", &request, fee, &[1, 1]).is_err());
+        assert!(build(&alice, 1_500_000).sign(PHRASE, "a", &request, fee + 1, &[1, 1]).is_err());
+        assert!(build(&alice, 1_500_000).sign(PHRASE, "a", &request, fee, &[1, (1 << 21) + 1]).is_err());
+        let first = proposal.sign(PHRASE, "a", &request, fee, &[1, 1]).unwrap();
+        let third = build(&carol, 1_500_000).sign(PHRASE, "c", &request, fee, &[1, 1]).unwrap();
+        let mut replies = [third, first].concat();
+        replies[..2 * bonsai::SIGNATURE_BYTES].rotate_left(bonsai::SIGNATURE_BYTES);
+        assert!(build(&alice, 1_500_000).finalize(&[2, 0], &replies).is_err());
+        replies[..2 * bonsai::SIGNATURE_BYTES].rotate_left(bonsai::SIGNATURE_BYTES);
+        let signed = build(&alice, 1_500_000).finalize(&[2, 0], &replies).unwrap();
+        let tx = Transaction::read(signed.as_slice(), BranchId::Nu8).unwrap();
+        let verifier = tx.prepare_pq_inputs(&[], &coins).unwrap();
+        verifier.verify(0).unwrap();
+        verifier.verify(1).unwrap();
+        let outputs = tx.pq_parts().unwrap().outputs();
+        assert_eq!(outputs.len(), 2);
+        assert_eq!(
+            outputs[0].commitment(),
+            parse_receiver(Network::TestNetwork, &recipient).unwrap().receiver.commitment()
+        );
+        assert_eq!(u64::from(outputs[0].value()), 1_500_000);
+        assert_eq!(outputs[1].commitment(), coins[1].commitment());
+        assert_eq!(u64::from(outputs[1].value()), 500_000 - fee);
+    }
+
+    #[test]
     fn signing_batches_require_canonical_encoding_and_full_origins() {
         let valid = batch("a", 1);
+        // Public key independently derived via zip32 0.2 SecretKey one level at a time
+        // at 48'/1'/0'/133273'/0'/0' with the final tag [1,0].
+        assert_eq!(
+            hex::encode(&valid),
+            concat!(
+                "5a343842010000000100010001bd6f3f55be12cd2e371c2c90fd0fdf52158a16e7f77c0debdbbdbc3a1c00fefa",
+                "300501009991080000010001f795a33040ab2c61ac3871d23fed2cbcce1b9333546cb4dc319ef5e485768a9364aa663602dd8de1"
+            )
+        );
         let mut nonminimal = valid.clone();
         nonminimal.splice(11..12, [0x80, 0]);
         assert!(decode_batch(&nonminimal).is_err());
