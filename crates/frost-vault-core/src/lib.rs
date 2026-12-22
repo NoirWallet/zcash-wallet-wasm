@@ -26,6 +26,9 @@
 pub mod custody;
 pub mod noise;
 pub mod protocol;
+pub mod transfer;
+#[cfg(feature = "qr")]
+pub mod qr;
 pub mod roster;
 pub mod seal;
 pub mod session;

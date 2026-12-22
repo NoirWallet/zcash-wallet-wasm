@@ -15,7 +15,7 @@ crate-type = ["cdylib", "rlib"]
 test-fixtures = ["dep:vault-fixtures"]
 
 [dependencies]
-frost-vault-core = { path = "../frost-vault-core" }
+frost-vault-core = { path = "../frost-vault-core", features = ["qr"] }
 vault-keyset = { path = "../vault-keyset" }
 vault-backup = { path = "../vault-backup" }
 zeroize = "1"

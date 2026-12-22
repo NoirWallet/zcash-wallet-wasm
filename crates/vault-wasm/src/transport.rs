@@ -19,6 +19,33 @@ pub struct NoiseXx {
     inner: noise::NoiseChannel,
 }
 
+/// Pass an outgoing message on the sender only. Resume from the receiver's next_index after pairing again.
+#[wasm_bindgen]
+pub struct VaultTransfer(frost_vault_core::transfer::Transfer);
+
+#[wasm_bindgen]
+impl VaultTransfer {
+    #[wasm_bindgen(constructor)]
+    pub fn new(peer: &[u8], session: &[u8], kind: u8, outgoing: Option<Vec<u8>>) -> Result<Self, JsError> {
+        frost_vault_core::transfer::Transfer::new(peer, session, kind, outgoing).map(Self).map_err(err)
+    }
+
+    pub fn next_index(&self) -> u32 {
+        self.0.next_index()
+    }
+
+    pub fn send(&self, channel: &mut NoiseXx, index: u32) -> Result<js_sys::Uint8Array, JsError> {
+        self.0.authenticate(&channel.inner.remote_static().unwrap_or_default()).map_err(err)?;
+        channel.encrypt(&self.0.frame(index).map_err(err)?)
+    }
+
+    pub fn receive(&mut self, channel: &mut NoiseXx, ciphertext: &[u8]) -> Result<Option<Vec<u8>>, JsError> {
+        self.0.authenticate(&channel.inner.remote_static().unwrap_or_default()).map_err(err)?;
+        let frame = channel.inner.decrypt(ciphertext).map_err(err)?;
+        self.0.receive(&frame).map_err(err)
+    }
+}
+
 #[wasm_bindgen]
 impl NoiseXx {
     /// The X25519 public key belonging to a static private key.

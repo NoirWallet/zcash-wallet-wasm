@@ -969,10 +969,12 @@ version = "0.1.0"
 dependencies = [
  "frost-rerandomized",
  "getrandom 0.2.17",
+ "minicbor",
  "rand_core 0.6.4",
  "reddsa 0.5.2",
  "sha2 0.10.9",
  "snow",
+ "ur",
  "x25519-dalek",
  "zeroize",
 ]
@@ -1440,7 +1442,6 @@ dependencies = [
  "frost-vault-core",
  "hex",
  "hkdf",
- "minicbor",
  "orchard",
  "pbkdf2",
  "pczt",
@@ -1452,7 +1453,6 @@ dependencies = [
  "snow",
  "thiserror",
  "uniffi",
- "ur",
  "vault-backup",
  "vault-fixtures",
  "vault-keyset",

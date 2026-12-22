@@ -13,20 +13,48 @@ test.beforeEach(async ({ page }) => {
     const identities = [0, 1].map(() => crypto.getRandomValues(new Uint8Array(32)))
     const roster = identities.map(id => NoiseXx.static_public_from(id))
     const empty = new Uint8Array()
-    const a = NoiseXx.initiator(identities[0], empty)
-    const b = NoiseXx.responder(identities[1], empty)
-    for (const [sender, receiver] of [[a, b], [b, a], [a, b]]) {
-      receiver.read_handshake(sender.write_handshake(empty))
+    const connect = (first = identities[0]) => {
+      const a = NoiseXx.initiator(first, empty)
+      const b = NoiseXx.responder(identities[1], empty)
+      for (const [sender, receiver] of [[a, b], [b, a], [a, b]]) {
+        receiver.read_handshake(sender.write_handshake(empty))
+      }
+      return [a, b]
     }
-    const channels = [a, b]
+    const channels = connect()
     const message = (slot, data) => [{ slot, ciphertext: channels[slot].encrypt(data), channel: channels[1 - slot] }]
     const device = async (name, slot) => new VaultDevice(await VaultStorage.open(name, codec), roster, slot, 2)
     const fails = async fn => {
       try { await fn() } catch { return true }
       return false
     }
-    window.vault = { wasm, device, message, codec, fails, hex, roster, channels }
+    window.vault = { wasm, device, message, codec, fails, hex, roster, channels, connect }
   }, process.env.VAULT_WASM_DIR)
+})
+
+test('multipart Noise transfer resumes on a fresh channel pinned to the same peer', async ({ page }) => {
+  const result = await page.evaluate(async () => {
+    const { wasm: { VaultTransfer, UrEncoder, UrDecoder }, roster, channels, connect, fails } = window.vault
+    const data = Uint8Array.from({ length: 78000 }, (_, i) => i % 251)
+    const session = crypto.getRandomValues(new Uint8Array(16))
+    const send = new VaultTransfer(roster[1], session, 1, data)
+    const receive = new VaultTransfer(roster[0], session, 1)
+    const qr = new UrEncoder(send.send(channels[0], 0), 240)
+    const scan = new UrDecoder()
+    const parts = Array.from({ length: qr.fragment_count() }, () => qr.next_part())
+    for (const part of parts.reverse()) scan.receive(part)
+    const partial = receive.receive(channels[1], scan.message())
+    const foreign = connect(crypto.getRandomValues(new Uint8Array(32)))
+    const wrongPeer = await fails(() => receive.receive(foreign[1], send.send(foreign[0], 1)))
+    const [sender, receiver] = connect()
+    const altered = new VaultTransfer(roster[1], session, 1, new Uint8Array(data.length))
+    const wrongData = await fails(() => receive.receive(receiver, altered.send(sender, 1)))
+    const resume = receive.next_index()
+    let completed
+    for (let i = resume; i < send.next_index(); i++) completed = receive.receive(receiver, send.send(sender, i))
+    return [partial == null, wrongPeer, wrongData, resume, completed.length, completed.every((v, i) => v === data[i])]
+  })
+  expect(result).toEqual([true, true, true, 1, 78000, true])
 })
 
 test('Ironwood activation requires both verified files and keeps the old account separate', async ({ page }) => {

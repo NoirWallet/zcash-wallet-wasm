@@ -64,6 +64,7 @@ mod codec;
 mod dkg;
 mod fixtures;
 mod keyset;
+mod qr;
 mod shares;
 mod signing;
 mod transport;
@@ -74,6 +75,7 @@ pub use dkg::*;
 #[cfg(feature = "test-fixtures")]
 pub use fixtures::*;
 pub use keyset::*;
+pub use qr::*;
 pub use shares::*;
 pub use signing::*;
 pub use transport::*;

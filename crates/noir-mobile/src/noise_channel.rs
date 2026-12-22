@@ -21,6 +21,34 @@ use crate::NoirError;
 const PATTERN: &str = "Noise_XX_25519_ChaChaPoly_BLAKE2s";
 const MAX_NOISE_MESSAGE: usize = 65535;
 
+#[derive(uniffi::Object)]
+pub struct VaultTransfer(Mutex<frost_vault_core::transfer::Transfer>);
+
+#[uniffi::export]
+impl VaultTransfer {
+    #[uniffi::constructor]
+    pub fn new(peer: Vec<u8>, session: Vec<u8>, kind: u8, outgoing: Option<Vec<u8>>) -> Result<Self, NoirError> {
+        let transfer = frost_vault_core::transfer::Transfer::new(&peer, &session, kind, outgoing).map_err(bad_input_msg)?;
+        Ok(Self(Mutex::new(transfer)))
+    }
+
+    pub fn next_index(&self) -> Result<u32, NoirError> {
+        Ok(self.0.lock().map_err(|_| bad_input_msg("transfer unavailable"))?.next_index())
+    }
+
+    pub fn send(&self, channel: &NoiseChannel, index: u32) -> Result<Vec<u8>, NoirError> {
+        let state = self.0.lock().map_err(|_| bad_input_msg("transfer unavailable"))?;
+        state.authenticate(&channel.remote_static()?).map_err(bad_input_msg)?;
+        channel.encrypt(state.frame(index).map_err(bad_input_msg)?)
+    }
+
+    pub fn receive(&self, channel: &NoiseChannel, ciphertext: Vec<u8>) -> Result<Option<Vec<u8>>, NoirError> {
+        let mut state = self.0.lock().map_err(|_| bad_input_msg("transfer unavailable"))?;
+        state.authenticate(&channel.remote_static()?).map_err(bad_input_msg)?;
+        state.receive(&channel.decrypt(ciphertext)?).map_err(bad_input_msg)
+    }
+}
+
 /// An X25519 static key pair.
 #[derive(uniffi::Record)]
 pub struct NoiseStaticKeypair {

@@ -25,12 +25,9 @@ pbkdf2 = "0.12.2"
 x25519-dalek = { version = "2", features = ["static_secrets"] }
 # Kept in step with the contract-side crates in this repository. Both ends of a cross-device ceremony must be
 # pinned to the same commit, otherwise DKG round 2 fails with "unsupported DKG broadcast format".
-frost-vault-core = { path = "../frost-vault-core" }
+frost-vault-core = { path = "../frost-vault-core", features = ["qr"] }
 pczt-signer-core = { path = "../pczt-signer-core" }
 vault-keyset = { path = "../vault-keyset" }
-ur = "0.4"
-# Parses UR fragments only to learn which originals each one carries, for restore progress; version matched to `ur`.
-minicbor = "0.19"
 # Only to name FROST's SigningShare / VerifyingShare types; version kept in step with frost-vault-core.
 reddsa = { version = "0.5.2", features = ["frost"] }
 
