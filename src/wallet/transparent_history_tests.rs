@@ -404,6 +404,21 @@ async fn lightwalletd_failover_retries_a_sync_on_the_matching_network() {
     assert_eq!(wallet.get_latest_block_height().await.unwrap(), u64::from(TIP + 3));
 }
 
+#[cfg(feature = "voting")]
+#[tokio::test]
+async fn voting_snapshot_retries_timeouts_only_on_verified_endpoints() {
+    let main = HistoryRpc::default();
+    let backup = HistoryRpc::default();
+    let mut wallet = Wallet::new(MemoryWalletDb::new(Network::MainNetwork, 100), main.clone(), Network::MainNetwork).unwrap();
+    wallet.set_lightwalletd_options(vec![backup.clone()], Duration::from_secs(1), Duration::from_secs(1), vec![]);
+    main.fail::<service::TreeState>("/GetTreeState", tonic::Status::deadline_exceeded("timeout"));
+    backup.reply("/GetLightdInfo", vec![service::LightdInfo { chain_name: "main".into(), ..Default::default() }]);
+    backup.reply("/GetTreeState", vec![empty_range_anchor(BIRTHDAY, 1)]);
+    assert_eq!(wallet.voting_tree_state(BIRTHDAY).await.unwrap().height, u64::from(BIRTHDAY));
+    backup.fail::<service::TreeState>("/GetTreeState", tonic::Status::invalid_argument("invalid height"));
+    assert!(matches!(wallet.voting_tree_state(BIRTHDAY).await, Err(super::Error::Grpc(status)) if status.code() == tonic::Code::InvalidArgument));
+}
+
 #[tokio::test]
 async fn account_import_restarts_the_birthday_lookup_after_tree_state_failure() {
     let network = Network::MainNetwork;
@@ -1265,11 +1280,11 @@ fn queue_chain_tip_ahead_of_history(db: &mut MemoryWalletDb<Network>) {
 
 #[tokio::test]
 async fn journal_batch_releases_wallet_during_download_and_checks_chain_before_commit() {
-    for rewind in [false, true] {
+    for (rewind, anchor_hash) in [(false, 0), (true, 0), (false, 7)] {
         let (mut wallet, _, _) = fixture();
         queue_chain_tip_ahead_of_history(Arc::get_mut(&mut wallet.db).unwrap().get_mut());
         let rpc = HistoryRpc::default();
-        rpc.reply("/GetTreeState", vec![empty_range_anchor(BIRTHDAY - 1, 0)]);
+        let anchor = rpc.pending_reply("/GetTreeState");
         let blocks = rpc.pending_reply("/GetBlockRange");
         wallet.client = super::CompactTxStreamerClient::new(rpc.clone());
 
@@ -1286,9 +1301,15 @@ async fn journal_batch_releases_wallet_during_download_and_checks_chain_before_c
 
         blocks.send(Ok(empty_range_block(BIRTHDAY, 1, 0))).await.unwrap();
         drop(blocks);
+        assert!(poll!(&mut batch).is_pending());
+        anchor.send(Ok(empty_range_anchor(BIRTHDAY - 1, anchor_hash))).await.unwrap();
+        drop(anchor);
         let result = batch.await;
         let db = wallet.db.read().await;
-        if rewind {
+        if anchor_hash != 0 {
+            assert!(matches!(result, Err(crate::Error::Grpc(status)) if status.code() == tonic::Code::Unavailable));
+            assert_eq!(bytes(&db), expected);
+        } else if rewind {
             assert!(matches!(result, Err(crate::Error::HistoryQueryStale)));
             assert_eq!(bytes(&db), expected);
         } else {
