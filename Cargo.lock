@@ -3387,10 +3387,9 @@ dependencies = [
 [[package]]
 name = "sinsemilla"
 version = "0.2.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ae8be47763e68830322a21f6f79ed3f69910f7613d190844f054425c5740615d"
 dependencies = [
  "group 0.14.0",
+ "once_cell",
  "pasta_curves 0.6.1",
  "subtle",
 ]
@@ -5141,6 +5140,7 @@ dependencies = [
  "serde-wasm-bindgen",
  "serde_json",
  "sha2 0.10.9",
+ "sinsemilla",
  "subtle",
  "thiserror 2.0.17",
  "time",

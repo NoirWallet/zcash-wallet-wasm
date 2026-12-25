@@ -14,7 +14,7 @@ wasm-opt = ["-O4", "-O4", "--flexible-inline-max-function-size=65", "--enable-th
 [features]
 default = ["wasm-parallel"]
 multicore = ["zcash_proofs/multicore", "zcash_primitives/multicore", "zcash_client_memory/multicore", "orchard/multicore"]
-wasm-parallel = ["wasm-bindgen-rayon", "multicore"]
+wasm-parallel = ["wasm-bindgen-rayon", "multicore", "dep:sinsemilla"]
 voting = ["dep:zcash_voting", "dep:futures-channel", "dep:base64", "dep:rand_core"]
 native-sdk = ["voting", "multicore", "tokio/rt-multi-thread", "tonic/channel", "tonic/tls-webpki-roots", "tonic/tls-ring", "dep:http-body-util", "dep:hyper", "dep:hyper-rustls", "dep:hyper-util", "dep:tonic-web", "dep:zeroize"]
 voting-test-fixtures = ["voting", "zcash_voting/test-fixtures"]
@@ -84,6 +84,8 @@ serde-wasm-bindgen = "0.6.5"
 
 wasm-bindgen-futures = "0.4.43"
 wasm-bindgen-rayon = { version = "1.3", optional = true }
+# Enable tables only on the local public-batch implementation.
+sinsemilla = { path = "./crates/sinsemilla", features = ["merkle-table"], optional = true }
 rayon = { version = "1.8", features = ["web_spin_lock"] }
 
 tracing-web = { version = "0.1.3" }
@@ -180,6 +182,7 @@ strip = true
 [patch.crates-io]
 zcash_address = { path = "./librustzcash/components/zcash_address" }
 shardtree = { path = "./crates/shardtree" }
+sinsemilla = { path = "./crates/sinsemilla" }
 voting-crypto-deps = { path = "./zcash_voting/browser-deps/voting-crypto-deps" }
 pczt = { path = "./librustzcash/pczt" }
 zcash_client_backend = { path = "./librustzcash/zcash_client_backend" }

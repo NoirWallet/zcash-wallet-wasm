@@ -172,6 +172,7 @@ enum VotingCall {
         round_id: String,
         key: SpendingKey,
         seed_fingerprint: Vec<u8>,
+        retry_rejected: Option<bool>,
     },
     SubmitBallot {
         round_id: String,
@@ -201,9 +202,10 @@ impl VotingCall {
                 round_id,
                 key,
                 seed_fingerprint,
+                retry_rejected,
             } => {
                 session
-                    .submit_delegation(round_id, key.derive()?, SeedFingerprint::from_bytes(&seed_fingerprint)?)
+                    .submit_delegation(round_id, key.derive()?, SeedFingerprint::from_bytes(&seed_fingerprint)?, retry_rejected)
                     .await
             }
             Self::SubmitBallot { round_id, decisions } => session.submit_ballot(round_id, decisions).await,
